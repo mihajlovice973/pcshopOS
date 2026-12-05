@@ -1,31 +1,35 @@
+
 -- =========================================================
 -- pcshopOS: EDIT — КОНСОЛЬНЫЙ РЕДАКТОР КОДА
 -- =========================================================
--- Версия: 3.0.1
+-- Версия: 3.1.1
 --
 -- Возможности:
 --   * Нумерация строк.
 --   * Подсветка Lua, JSON и JavaScript.
---   * Автоматическое определение языка по расширению.
+--   * Автоматическое определение языка.
 --   * Поддержка Unicode и кириллицы.
 --   * Поиск текста.
 --   * Вставка из буфера обмена.
+--   * Вставка по средней кнопке мыши (если клиент
+--     отправляет событие clipboard).
 --   * Прокрутка мышью без перемещения курсора.
 --   * Сохранение файлов.
 --   * Отмена последнего действия.
 --   * Удаление строк и содержимого.
 --   * Защита несохранённых изменений.
---   * Перерисовка экрана по необходимости.
 --   * Проверка ошибок файловых операций.
 --
 -- Управление:
 --   Ctrl + S       Сохранить.
 --   Ctrl + W       Выйти.
---   Ctrl + F       Найти.
+--   Ctrl + F       Поиск.
 --   Ctrl + G       Следующее совпадение.
 --   Ctrl + K       Удалить строку.
 --   Ctrl + U       Отменить действие.
---   Ctrl + L       Очистить файл.
+--   Ctrl + O       Очистить файл.
+--   Ctrl + V       Вставить из буфера обмена.
+--   Средняя кнопка Вставить (если доступно событие clipboard).
 --   Стрелки        Перемещение курсора.
 --   Home / End     Начало / конец строки.
 --   PageUp/Down    Перемещение на страницу.
@@ -40,7 +44,7 @@ local text = require("text")
 local unicode = require("unicode")
 local event = require("event")
 
-local VERSION = "3.0.1"
+local VERSION = "3.1.1"
 
 -- =========================================================
 -- ПРОВЕРКА ТЕРМИНАЛА
@@ -82,7 +86,8 @@ if options.help then
   Ctrl+G       Следующее совпадение.
   Ctrl+K       Удалить строку.
   Ctrl+U       Отменить действие.
-  Ctrl+L       Очистить файл.
+  Ctrl+O       Очистить файл.
+  Ctrl+V       Вставить из буфера обмена.
 
 Поддерживаемые языки:
   Lua, JSON, JavaScript, обычный текст.
@@ -114,7 +119,6 @@ if fs.isDirectory(filename) then
 end
 
 local fileSystem = fs.get(filename)
-
 local readonly = options.r == true
 
 if fileSystem then
@@ -180,10 +184,6 @@ local screenDirty = true
 local cursorX = 1
 local cursorY = 1
 
--- cursorX — позиция в символах Unicode.
--- scrollX — горизонтальное смещение в экранных ячейках.
--- scrollY — вертикальное смещение в строках.
-
 local scrollX = 0
 local scrollY = 0
 
@@ -200,31 +200,6 @@ local gutterWidth = 5
 local contentHeight = 1
 
 local statusMessage = ""
-
--- =========================================================
--- ЗАЩИТА ОТ ПОВТОРНОГО CTRL + K
--- =========================================================
-
-local heldKeys = {}
-
-local function isKeyRepeat(code)
-  if code == nil then
-    return false
-  end
-
-  if heldKeys[code] then
-    return true
-  end
-
-  heldKeys[code] = true
-  return false
-end
-
-local function releaseKey(code)
-  if code ~= nil then
-    heldKeys[code] = nil
-  end
-end
 
 -- =========================================================
 -- ОПРЕДЕЛЕНИЕ ЯЗЫКА
@@ -247,7 +222,7 @@ elseif extension == "js" or
 end
 
 -- =========================================================
--- ОБНОВЛЕНИЕ ЭКРАНА
+-- ОТРИСОВКА И ЦВЕТА
 -- =========================================================
 
 local function invalidate()
@@ -284,7 +259,7 @@ local function setStatus(message)
 end
 
 -- =========================================================
--- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+-- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ UNICODE
 -- =========================================================
 
 local function line()
@@ -307,6 +282,18 @@ local function suffix(value, start)
   return unicode.sub(value or "", start)
 end
 
+local function charAt(value, position)
+  return unicode.sub(value or "", position, position)
+end
+
+local function charToByte(value, position)
+  if position <= 1 then
+    return 1
+  end
+
+  return #unicode.sub(value, 1, position - 1) + 1
+end
+
 local function clampCursor()
   if #buffer == 0 then
     buffer[1] = ""
@@ -321,17 +308,12 @@ local function clampCursor()
 end
 
 local function cursorDisplayX()
-  return displayWidth(
-    prefix(line(), cursorX - 1)
-  ) + 1
+  return displayWidth(prefix(line(), cursorX - 1)) + 1
 end
 
 -- =========================================================
--- ПРОКРУТКА И ВИДИМОСТЬ КУРСОРА
+-- ПРОКРУТКА
 -- =========================================================
-
--- Эта функция ограничивает прокрутку,
--- но не перемещает её вслед за курсором.
 
 local function updateViewport()
   clampCursor()
@@ -357,9 +339,6 @@ local function updateViewport()
 
   scrollX = math.max(0, scrollX)
 end
-
--- Вызывается при перемещении курсора,
--- чтобы курсор оставался в видимой области.
 
 local function ensureCursorVisible()
   clampCursor()
@@ -389,10 +368,6 @@ local function ensureCursorVisible()
 
   scrollX = math.max(0, scrollX)
 end
-
--- Экранные координаты курсора.
--- Если курсор находится за пределами экрана,
--- функция всё равно возвращает его реальные координаты.
 
 local function cursorPosition()
   local x = areaX + gutterWidth +
@@ -446,7 +421,7 @@ local function undo()
 end
 
 -- =========================================================
--- ПОДСВЕТКА СИНТАКСИСА
+-- КЛЮЧЕВЫЕ СЛОВА
 -- =========================================================
 
 local luaKeywords = {
@@ -519,22 +494,54 @@ local jsKeywords = {
   ["yield"] = true
 }
 
+-- =========================================================
+-- ПРОВЕРКА СИМВОЛОВ
+-- =========================================================
+
 local function isDigit(char)
-  return char ~= "" and char:match("%d") ~= nil
+  return char ~= "" and char:match("^%d$") ~= nil
+end
+
+local function isAsciiIdentifierStart(char)
+  return char ~= "" and char:match("^[%a_$]$") ~= nil
+end
+
+local function isAsciiIdentifier(char)
+  return char ~= "" and char:match("^[%w_$]$") ~= nil
 end
 
 local function isIdentifierStart(char)
-  return char ~= "" and char:match("[%a_$]") ~= nil
+  if char == "" then
+    return false
+  end
+
+  if isAsciiIdentifierStart(char) then
+    return true
+  end
+
+  return char:byte(1) >= 128
 end
 
 local function isIdentifier(char)
-  return char ~= "" and char:match("[%w_$]") ~= nil
+  if char == "" then
+    return false
+  end
+
+  if isAsciiIdentifier(char) then
+    return true
+  end
+
+  return char:byte(1) >= 128
 end
+
+-- =========================================================
+-- ТОКЕНИЗАТОР
+-- =========================================================
 
 local function tokenize(source)
   local tokens = {}
   local position = 1
-  local length = #source
+  local length = unicode.len(source)
 
   local function add(value, color)
     if value ~= "" then
@@ -545,56 +552,56 @@ local function tokenize(source)
     end
   end
 
-  while position <= length do
-    local char = source:sub(position, position)
-    local nextChar = source:sub(position + 1, position + 1)
+  local function restFrom(pos)
+    return unicode.sub(source, pos)
+  end
 
-    -- Пробелы.
-    if char:match("%s") then
+  while position <= length do
+    local char = charAt(source, position)
+    local nextChar = charAt(source, position + 1)
+
+    if char:match("^%s$") then
       local start = position
 
       repeat
         position = position + 1
       until position > length or
-        not source:sub(position, position):match("%s")
+        not charAt(source, position):match("^%s$")
 
       add(
-        source:sub(start, position - 1),
+        unicode.sub(source, start, position - 1),
         COLORS.foreground
       )
 
-    -- Комментарии Lua.
     elseif language == "lua" and
       char == "-" and nextChar == "-" then
 
-      add(source:sub(position), COLORS.comment)
+      add(restFrom(position), COLORS.comment)
       break
 
-    -- Комментарии JavaScript.
     elseif language == "javascript" and
       char == "/" and nextChar == "/" then
 
-      add(source:sub(position), COLORS.comment)
+      add(restFrom(position), COLORS.comment)
       break
 
     elseif language == "javascript" and
       char == "/" and nextChar == "*" then
 
-      local finish = source:find("*/", position + 2, true)
+      local startByte = charToByte(source, position)
+      local finishByte = source:find("*/", startByte + 2, true)
 
-      if finish then
-        add(
-          source:sub(position, finish + 1),
-          COLORS.comment
-        )
+      if finishByte then
+        local comment = source:sub(startByte, finishByte + 1)
+        add(comment, COLORS.comment)
 
-        position = finish + 2
+        local consumed = unicode.len(comment)
+        position = position + consumed
       else
-        add(source:sub(position), COLORS.comment)
+        add(restFrom(position), COLORS.comment)
         break
       end
 
-    -- Строки.
     elseif char == '"' or char == "'" or
       (language == "javascript" and char == "`") then
 
@@ -604,7 +611,7 @@ local function tokenize(source)
       position = position + 1
 
       while position <= length do
-        local current = source:sub(position, position)
+        local current = charAt(source, position)
 
         if current == "\\" then
           position = position + 2
@@ -617,20 +624,19 @@ local function tokenize(source)
       end
 
       add(
-        source:sub(start, math.min(position - 1, length)),
+        unicode.sub(source, start, math.min(position - 1, length)),
         COLORS.string
       )
 
-    -- Числа.
     elseif isDigit(char) then
       local start = position
 
       position = position + 1
 
       while position <= length do
-        local current = source:sub(position, position)
+        local current = charAt(source, position)
 
-        if current:match("[%w%.]") then
+        if current:match("^[%w%.]$") then
           position = position + 1
         else
           break
@@ -638,22 +644,21 @@ local function tokenize(source)
       end
 
       add(
-        source:sub(start, position - 1),
+        unicode.sub(source, start, position - 1),
         COLORS.number
       )
 
-    -- Идентификаторы.
     elseif isIdentifierStart(char) then
       local start = position
 
       position = position + 1
 
       while position <= length and
-        isIdentifier(source:sub(position, position)) do
+        isIdentifier(charAt(source, position)) do
         position = position + 1
       end
 
-      local word = source:sub(start, position - 1)
+      local word = unicode.sub(source, start, position - 1)
       local color = COLORS.foreground
 
       if language == "lua" and luaKeywords[word] then
@@ -670,18 +675,20 @@ local function tokenize(source)
         end
       end
 
-      if color == COLORS.foreground and
-        source:sub(position):match("^%s*%(") then
-        color = COLORS.functionName
+      if color == COLORS.foreground then
+        local rest = restFrom(position)
+
+        if rest:match("^%s*%(") then
+          color = COLORS.functionName
+        end
       end
 
       add(word, color)
 
-    -- Остальные символы.
     else
       local color = COLORS.punctuation
 
-      if char:match("[=+*/<>!%-%%%^~]") then
+      if char:match("^[=+*/<>!%-%%%^~]$") then
         color = COLORS.operator
       elseif char == ":" and language == "json" then
         color = COLORS.operator
@@ -733,13 +740,7 @@ local function drawHighlightedLine(x, y, width, source)
         x + math.max(tokenStart, visibleStart) - visibleStart
 
       if shown ~= "" then
-        writeAt(
-          drawX,
-          y,
-          shown,
-          token.color,
-          nil
-        )
+        writeAt(drawX, y, shown, token.color, nil)
       end
     end
 
@@ -766,7 +767,6 @@ local function drawLine(index)
 
   gpu.fill(areaX, y, areaW, 1, " ")
 
-  -- Номер строки.
   setBackground(COLORS.gutter)
 
   setColor(current and
@@ -781,7 +781,6 @@ local function drawLine(index)
 
   gpu.set(areaX, y, number .. " ")
 
-  -- Содержимое.
   setBackground(current and
     COLORS.currentLine or COLORS.background)
 
@@ -892,9 +891,9 @@ local function drawFooter()
   setColor(COLORS.headerText)
 
   gpu.fill(areaX, y, areaW, 1, " ")
-  
+
   local footer =
-    "Contrl +  ^S Сохранить  ^W Выход  ^F Поиск  ^K Удалить  ^O Очистить  ^U Отмена "
+    " ^S Сохранить  ^W Выход  ^F Поиск  ^K Удалить  ^O Очистить  ^U Отмена "
 
   if displayWidth(footer) > areaW then
     footer = unicode.wtrunc(footer, areaW)
@@ -1030,9 +1029,6 @@ local function saveFile()
 
   dirty = false
   undoStack = {}
-
-  setBackground(COLORS.background)
-  setColor(COLORS.foreground)
 
   statusMessage = ""
   invalidate()
@@ -1214,7 +1210,6 @@ local function backspace()
     buffer[cursorY] = before .. after
 
     cursorX = cursorX - 1
-
     dirty = true
 
   elseif cursorY > 1 then
@@ -1274,7 +1269,7 @@ local function deleteCharacter()
 end
 
 -- =========================================================
--- УДАЛЕНИЕ СТРОКИ — CTRL + K
+-- УДАЛЕНИЕ СТРОКИ
 -- =========================================================
 
 local function deleteLine()
@@ -1294,12 +1289,11 @@ local function deleteLine()
   ensureCursorVisible()
 
   dirty = true
-
   setStatus("Строка удалена.")
 end
 
 -- =========================================================
--- ОЧИСТКА ФАЙЛА — CTRL + L
+-- ОЧИСТКА ФАЙЛА
 -- =========================================================
 
 local function clearFile()
@@ -1351,10 +1345,10 @@ local function findNext()
 
     local searchStart = offset == 0 and startX or 1
 
-    local byteStart = #prefix(
+    local byteStart = charToByte(
       buffer[row],
-      searchStart - 1
-    ) + 1
+      searchStart
+    )
 
     local position = buffer[row]:find(
       findText,
@@ -1372,7 +1366,6 @@ local function findNext()
       lastSearch = findText
 
       ensureCursorVisible()
-
       setStatus("Найдено: " .. findText)
 
       return true
@@ -1385,7 +1378,7 @@ local function findNext()
 end
 
 -- =========================================================
--- ВВОД ПОИСКОВОГО ЗАПРОСА
+-- ПРЕОБРАЗОВАНИЕ CTRL-КЛАВИШ
 -- =========================================================
 
 local function getControlLetter(char)
@@ -1407,6 +1400,32 @@ local function getControlLetter(char)
 
   return nil
 end
+
+-- =========================================================
+-- ПОЛУЧЕНИЕ СИМВОЛА С КЛАВИАТУРЫ
+-- =========================================================
+
+local function getTypedCharacter(char)
+  if type(char) ~= "number" or char <= 0 then
+    return nil
+  end
+
+  if keyboard.isControl(char) then
+    return nil
+  end
+
+  local success, result = pcall(unicode.char, char)
+
+  if not success or type(result) ~= "string" then
+    return nil
+  end
+
+  return result
+end
+
+-- =========================================================
+-- ВВОД ПОИСКОВОГО ЗАПРОСА
+-- =========================================================
 
 local function searchPrompt()
   local query = findText
@@ -1462,10 +1481,12 @@ local function searchPrompt()
       elseif code == keyboard.keys.back then
         query = unicode.sub(query, 1, -2)
 
-      elseif not keyboard.isControl(char) and
-        char and char ~= 0 then
+      else
+        local typed = getTypedCharacter(char)
 
-        query = query .. unicode.char(char)
+        if typed then
+          query = query .. typed
+        end
       end
     end
   end
@@ -1548,7 +1569,7 @@ local function onKeyDown(char, code)
         setStatus("Нет действий для отмены.")
       end
 
-    elseif key == "l" then
+    elseif key == "o" then
       clearFile()
     end
 
@@ -1598,10 +1619,12 @@ local function onKeyDown(char, code)
   elseif code == keyboard.keys.tab then
     insertText("  ")
 
-  elseif not keyboard.isControl(char) and
-    char ~= 0 and char ~= nil then
+  else
+    local typed = getTypedCharacter(char)
 
-    insertText(unicode.char(char))
+    if typed then
+      insertText(typed)
+    end
   end
 end
 
@@ -1724,6 +1747,31 @@ if not loaded then
 end
 
 -- =========================================================
+-- ЗАЩИТА ОТ ПОВТОРНОГО CTRL + K
+-- =========================================================
+
+local heldKeys = {}
+
+local function isKeyRepeat(code)
+  if code == nil then
+    return false
+  end
+
+  if heldKeys[code] then
+    return true
+  end
+
+  heldKeys[code] = true
+  return false
+end
+
+local function releaseKey(code)
+  if code ~= nil then
+    heldKeys[code] = nil
+  end
+end
+
+-- =========================================================
 -- ЗАПУСК РЕДАКТОРА
 -- =========================================================
 
@@ -1784,13 +1832,20 @@ local success, editorError = pcall(function()
 
       releaseKey(b)
 
+    -- Вставка текста из буфера обмена.
+    elseif eventName == "clipboard" and
+      address == term.keyboard() then
+
+      if not readonly then
+        pasteClipboard(tostring(a or ""))
+      end
+
     -- Колёсико мыши.
     elseif eventName == "scroll" and
       address == term.screen() then
 
       local scrollAmount = tonumber(c) or 0
 
-      -- Собираем накопившиеся события прокрутки.
       while true do
         local nextEvent, nextAddress, nextX, nextY, nextDirection =
           event.pull(0, "scroll")
@@ -1825,38 +1880,45 @@ local success, editorError = pcall(function()
     elseif eventName == "touch" and
       address == term.screen() then
 
-      local x = a - areaX + 1
-      local y = b - areaY + 1
+      -- Средняя кнопка мыши.
+      if c == 2 then
+        -- Не перемещаем курсор.
+        -- Вставка произойдёт при получении clipboard.
 
-      if y >= 1 and y <= contentHeight then
-        cursorY = y + scrollY
+      else
+        local x = a - areaX + 1
+        local y = b - areaY + 1
 
-        if x > gutterWidth then
-          local targetDisplayX =
-            x - gutterWidth + scrollX
+        if y >= 1 and y <= contentHeight then
+          cursorY = y + scrollY
 
-          local current = line()
+          if x > gutterWidth then
+            local targetDisplayX =
+              x - gutterWidth + scrollX
 
-          cursorX = 1
+            local current = line()
 
-          while cursorX <= lineLength(current) do
-            local width = displayWidth(
-              prefix(current, cursorX)
-            )
+            cursorX = 1
 
-            if width >= targetDisplayX then
-              break
+            while cursorX <= lineLength(current) do
+              local width = displayWidth(
+                prefix(current, cursorX)
+              )
+
+              if width >= targetDisplayX then
+                break
+              end
+
+              cursorX = cursorX + 1
             end
-
-            cursorX = cursorX + 1
+          else
+            cursorX = 1
           end
-        else
-          cursorX = 1
-        end
 
-        clampCursor()
-        ensureCursorVisible()
-        invalidate()
+          clampCursor()
+          ensureCursorVisible()
+          invalidate()
+        end
       end
 
     -- Перемещение мыши с зажатой кнопкой.
