@@ -2,18 +2,22 @@
 -- =========================================================
 -- pcshopOS: EDIT — КОНСОЛЬНЫЙ РЕДАКТОР КОДА
 -- =========================================================
--- Версия: 2.0.0
+-- Версия: 3.0.0
 --
 -- Возможности:
 --   * Нумерация строк.
 --   * Подсветка Lua, JSON и JavaScript.
 --   * Автоматическое определение языка.
---   * Поиск текста с поддержкой вставки из буфера обмена.
+--   * Unicode и поддержка кириллицы.
+--   * Поиск текста.
+--   * Вставка из буфера обмена.
 --   * Прокрутка мышью.
 --   * Сохранение файлов.
 --   * Отмена последнего действия.
---   * Удаление строк и всего содержимого.
---   * Защита от потери несохранённых изменений.
+--   * Удаление строк и содержимого.
+--   * Защита несохранённых изменений.
+--   * Перерисовка экрана по необходимости.
+--   * Проверка ошибок файловых операций.
 --
 -- Управление:
 --   Ctrl + S       Сохранить.
@@ -35,9 +39,8 @@ local shell = require("shell")
 local term = require("term")
 local text = require("text")
 local unicode = require("unicode")
-local computer = require("computer")
 
-local VERSION = "2.0.0"
+local VERSION = "3.0.0"
 
 -- =========================================================
 -- ПРОВЕРКА ТЕРМИНАЛА
@@ -65,10 +68,12 @@ end
 if options.help then
   io.write([[
 Использование:
-  edit [ФАЙЛ]
+  edit [ОПЦИИ] <ФАЙЛ>
 
-Назначение:
-  Консольный редактор файлов pcshopOS.
+Опции:
+  -h, --help       Показать справку.
+  -v, --version    Показать версию.
+  -r               Открыть только для чтения.
 
 Горячие клавиши:
   Ctrl+S       Сохранить файл.
@@ -152,7 +157,6 @@ local COLORS = {
   operator = 0x89DDFF,
   boolean = 0xFFCB6B,
   punctuation = 0xB0BEC5,
-  property = 0xF07178,
 
   selection = 0x334A65,
   search = 0xE5C07B,
@@ -164,29 +168,34 @@ local COLORS = {
 -- СОСТОЯНИЕ РЕДАКТОРА
 -- =========================================================
 
-local buffer = {}
+local buffer = {""}
+
 local running = true
 local dirty = false
+local screenDirty = true
 
 local cursorX = 1
 local cursorY = 1
+
+-- cursorX — позиция в символах Unicode.
+-- scrollX — горизонтальное смещение в экранных ячейках.
 
 local scrollX = 0
 local scrollY = 0
 
 local undoStack = {}
-local MAX_UNDO = 50
+local MAX_UNDO = 30
 
 local findText = ""
 local lastSearch = ""
-
-local clipboardBuffer = ""
 
 local language = "text"
 
 local areaX, areaY, areaW, areaH
 local gutterWidth = 5
-local contentHeight
+local contentHeight = 1
+
+local statusMessage = ""
 
 -- =========================================================
 -- ОПРЕДЕЛЕНИЕ ЯЗЫКА
@@ -202,13 +211,19 @@ if extension == "lua" then
   language = "lua"
 elseif extension == "json" then
   language = "json"
-elseif extension == "js" or extension == "mjs" or extension == "cjs" then
+elseif extension == "js" or
+       extension == "mjs" or
+       extension == "cjs" then
   language = "javascript"
 end
 
 -- =========================================================
--- ЦВЕТОВОЙ ВЫВОД
+-- ОБНОВЛЕНИЕ ЭКРАНА
 -- =========================================================
+
+local function invalidate()
+  screenDirty = true
+end
 
 local function setColor(color)
   gpu.setForeground(color)
@@ -219,6 +234,10 @@ local function setBackground(color)
 end
 
 local function writeAt(x, y, value, color, background)
+  if not value or value == "" then
+    return
+  end
+
   if color then
     setColor(color)
   end
@@ -230,8 +249,85 @@ local function writeAt(x, y, value, color, background)
   gpu.set(x, y, value)
 end
 
+local function setStatus(message)
+  statusMessage = tostring(message or "")
+  invalidate()
+end
+
 -- =========================================================
--- СОХРАНЕНИЕ ИСТОРИИ ИЗМЕНЕНИЙ
+-- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+-- =========================================================
+
+local function line()
+  return buffer[cursorY] or ""
+end
+
+local function lineLength(value)
+  return unicode.len(value or "")
+end
+
+local function displayWidth(value)
+  return unicode.wlen(value or "")
+end
+
+local function prefix(value, count)
+  return unicode.sub(value or "", 1, count)
+end
+
+local function suffix(value, start)
+  return unicode.sub(value or "", start)
+end
+
+local function clampCursor()
+  if #buffer == 0 then
+    buffer[1] = ""
+  end
+
+  cursorY = math.max(1, math.min(#buffer, cursorY))
+
+  cursorX = math.max(
+    1,
+    math.min(lineLength(line()) + 1, cursorX)
+  )
+end
+
+local function cursorDisplayX()
+  return displayWidth(
+    prefix(line(), cursorX - 1)
+  ) + 1
+end
+
+local function updateViewport()
+  clampCursor()
+
+  local visibleHeight = math.max(1, contentHeight)
+  local visibleWidth = math.max(1, areaW - gutterWidth)
+
+  if cursorY <= scrollY then
+    scrollY = cursorY - 1
+  elseif cursorY > scrollY + visibleHeight then
+    scrollY = cursorY - visibleHeight
+  end
+
+  local displayX = cursorDisplayX()
+
+  if displayX <= scrollX then
+    scrollX = displayX - 1
+  elseif displayX > scrollX + visibleWidth then
+    scrollX = displayX - visibleWidth
+  end
+
+  scrollX = math.max(0, scrollX)
+  scrollY = math.max(0, scrollY)
+end
+
+local function cursorPosition()
+  return areaX + gutterWidth + cursorDisplayX() - scrollX - 1,
+         areaY + cursorY - scrollY - 1
+end
+
+-- =========================================================
+-- ИСТОРИЯ ИЗМЕНЕНИЙ
 -- =========================================================
 
 local function saveUndo()
@@ -265,51 +361,10 @@ local function undo()
 
   dirty = true
 
-  return true
-end
-
--- =========================================================
--- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
--- =========================================================
-
-local function line()
-  return buffer[cursorY] or ""
-end
-
-local function lineLength()
-  return unicode.wlen(line())
-end
-
-local function clampCursor()
-  cursorY = math.max(1, math.min(#buffer, cursorY))
-  cursorX = math.max(1, math.min(lineLength() + 1, cursorX))
-end
-
-local function updateViewport()
   clampCursor()
+  invalidate()
 
-  local visibleHeight = contentHeight
-  local visibleWidth = areaW - gutterWidth
-
-  if cursorY <= scrollY then
-    scrollY = cursorY - 1
-  elseif cursorY > scrollY + visibleHeight then
-    scrollY = cursorY - visibleHeight
-  end
-
-  if cursorX <= scrollX then
-    scrollX = cursorX - 1
-  elseif cursorX > scrollX + visibleWidth then
-    scrollX = cursorX - visibleWidth
-  end
-
-  scrollY = math.max(0, scrollY)
-  scrollX = math.max(0, scrollX)
-end
-
-local function cursorPosition()
-  return gutterWidth + cursorX - scrollX,
-         cursorY - scrollY
+  return true
 end
 
 -- =========================================================
@@ -387,15 +442,15 @@ local jsKeywords = {
 }
 
 local function isDigit(char)
-  return char and char:match("%d") ~= nil
+  return char ~= "" and char:match("%d") ~= nil
 end
 
 local function isIdentifierStart(char)
-  return char and char:match("[%a_$]") ~= nil
+  return char ~= "" and char:match("[%a_$]") ~= nil
 end
 
 local function isIdentifier(char)
-  return char and char:match("[%w_$]") ~= nil
+  return char ~= "" and char:match("[%w_$]") ~= nil
 end
 
 local function tokenize(source)
@@ -404,10 +459,12 @@ local function tokenize(source)
   local length = #source
 
   local function add(value, color)
-    tokens[#tokens + 1] = {
-      value = value,
-      color = color
-    }
+    if value ~= "" then
+      tokens[#tokens + 1] = {
+        value = value,
+        color = color
+      }
+    end
   end
 
   while position <= length do
@@ -418,29 +475,41 @@ local function tokenize(source)
     if char:match("%s") then
       local start = position
 
-      while position <= length and
-        source:sub(position, position):match("%s") do
+      repeat
         position = position + 1
-      end
+      until position > length or
+        not source:sub(position, position):match("%s")
 
-      add(source:sub(start, position - 1), COLORS.foreground)
+      add(
+        source:sub(start, position - 1),
+        COLORS.foreground
+      )
 
     -- Комментарии Lua.
-    elseif language == "lua" and char == "-" and nextChar == "-" then
+    elseif language == "lua" and
+      char == "-" and nextChar == "-" then
+
       add(source:sub(position), COLORS.comment)
       break
 
     -- Комментарии JavaScript.
-    elseif language == "javascript" and char == "/" and nextChar == "/" then
+    elseif language == "javascript" and
+      char == "/" and nextChar == "/" then
+
       add(source:sub(position), COLORS.comment)
       break
 
-    -- Многострочные комментарии JavaScript.
-    elseif language == "javascript" and char == "/" and nextChar == "*" then
+    elseif language == "javascript" and
+      char == "/" and nextChar == "*" then
+
       local finish = source:find("*/", position + 2, true)
 
       if finish then
-        add(source:sub(position, finish + 1), COLORS.comment)
+        add(
+          source:sub(position, finish + 1),
+          COLORS.comment
+        )
+
         position = finish + 2
       else
         add(source:sub(position), COLORS.comment)
@@ -453,6 +522,7 @@ local function tokenize(source)
 
       local quote = char
       local start = position
+
       position = position + 1
 
       while position <= length do
@@ -468,11 +538,15 @@ local function tokenize(source)
         end
       end
 
-      add(source:sub(start, position - 1), COLORS.string)
+      add(
+        source:sub(start, math.min(position - 1, length)),
+        COLORS.string
+      )
 
     -- Числа.
     elseif isDigit(char) then
       local start = position
+
       position = position + 1
 
       while position <= length do
@@ -485,11 +559,15 @@ local function tokenize(source)
         end
       end
 
-      add(source:sub(start, position - 1), COLORS.number)
+      add(
+        source:sub(start, position - 1),
+        COLORS.number
+      )
 
-    -- Идентификаторы и ключевые слова.
+    -- Идентификаторы.
     elseif isIdentifierStart(char) then
       local start = position
+
       position = position + 1
 
       while position <= length and
@@ -502,10 +580,14 @@ local function tokenize(source)
 
       if language == "lua" and luaKeywords[word] then
         color = COLORS.keyword
+
       elseif language == "javascript" and jsKeywords[word] then
         color = COLORS.keyword
+
       elseif language == "json" then
-        if word == "true" or word == "false" or word == "null" then
+        if word == "true" or
+           word == "false" or
+           word == "null" then
           color = COLORS.boolean
         end
       end
@@ -517,7 +599,7 @@ local function tokenize(source)
 
       add(word, color)
 
-    -- Операторы и знаки.
+    -- Остальные символы.
     else
       local color = COLORS.punctuation
 
@@ -535,8 +617,13 @@ local function tokenize(source)
   return tokens
 end
 
+-- =========================================================
+-- ОТРИСОВКА ПОДСВЕТКИ
+-- =========================================================
+
 local function drawHighlightedLine(x, y, width, source)
   local tokens = tokenize(source)
+
   local visibleStart = scrollX + 1
   local visibleEnd = scrollX + width
 
@@ -545,25 +632,36 @@ local function drawHighlightedLine(x, y, width, source)
   for i = 1, #tokens do
     local token = tokens[i]
     local value = token.value
-    local tokenWidth = unicode.wlen(value)
+
+    local tokenWidth = displayWidth(value)
 
     local tokenStart = currentPosition
     local tokenEnd = currentPosition + tokenWidth - 1
 
-    if tokenEnd >= visibleStart and tokenStart <= visibleEnd then
+    if tokenEnd >= visibleStart and
+       tokenStart <= visibleEnd then
+
       local skip = math.max(0, visibleStart - tokenStart)
       local shown = unicode.sub(value, skip + 1)
 
-      local remaining = visibleEnd - math.max(tokenStart, visibleStart) + 1
+      local remaining =
+        visibleEnd - math.max(tokenStart, visibleStart) + 1
 
-      if unicode.wlen(shown) > remaining then
-        shown = unicode.wtrunc(shown, remaining + 1)
+      if displayWidth(shown) > remaining then
+        shown = unicode.wtrunc(shown, remaining)
       end
 
-      local drawX = x + math.max(tokenStart, visibleStart) - visibleStart
+      local drawX =
+        x + math.max(tokenStart, visibleStart) - visibleStart
 
       if shown ~= "" then
-        writeAt(drawX, y, shown, token.color, COLORS.background)
+        writeAt(
+          drawX,
+          y,
+          shown,
+          token.color,
+          nil
+        )
       end
     end
 
@@ -572,7 +670,7 @@ local function drawHighlightedLine(x, y, width, source)
 end
 
 -- =========================================================
--- ОТРИСОВКА СТРОКИ
+-- ОТРИСОВКА СТРОК
 -- =========================================================
 
 local function drawLine(index)
@@ -585,20 +683,29 @@ local function drawLine(index)
   local y = areaY + visibleRow - 1
   local current = index == cursorY
 
-  setBackground(current and COLORS.currentLine or COLORS.background)
+  setBackground(current and
+    COLORS.currentLine or COLORS.background)
+
   gpu.fill(areaX, y, areaW, 1, " ")
 
   -- Номер строки.
   setBackground(COLORS.gutter)
-  setColor(current and COLORS.headerText or COLORS.lineNumber)
+
+  setColor(current and
+    COLORS.headerText or COLORS.lineNumber)
 
   local number = tostring(index)
-  number = text.padLeft(number, gutterWidth - 1)
+
+  number = text.padLeft(
+    number,
+    math.max(1, gutterWidth - 1)
+  )
 
   gpu.set(areaX, y, number .. " ")
 
-  -- Содержимое строки.
-  setBackground(current and COLORS.currentLine or COLORS.background)
+  -- Содержимое.
+  setBackground(current and
+    COLORS.currentLine or COLORS.background)
 
   drawHighlightedLine(
     areaX + gutterWidth,
@@ -621,32 +728,32 @@ local function drawHeader()
   local title = " pcshopOS EDIT "
   local fileName = fs.name(filename)
 
-  local info = " " .. fileName .. " "
-  local lang = " " .. language:upper() .. " "
+  local info = " " .. fileName ..
+    (dirty and " * " or " ")
 
-  if dirty then
-    info = info .. "*"
-  end
+  local lang = " " .. language:upper() .. " "
 
   gpu.set(areaX, areaY - 1, title)
 
-  local infoX = areaX + areaW - unicode.wlen(info) - unicode.wlen(lang)
+  local infoWidth =
+    displayWidth(info) + displayWidth(lang)
 
-  if infoX > areaX + unicode.wlen(title) then
+  local infoX = areaX + areaW - infoWidth
+
+  if infoX > areaX + displayWidth(title) then
     gpu.set(infoX, areaY - 1, info)
-    gpu.set(infoX + unicode.wlen(info), areaY - 1, lang)
+
+    gpu.set(
+      infoX + displayWidth(info),
+      areaY - 1,
+      lang
+    )
   end
 end
 
 -- =========================================================
 -- СТАТУСНАЯ ПАНЕЛЬ
 -- =========================================================
-
-local statusMessage = ""
-
-local function setStatus(message)
-  statusMessage = tostring(message or "")
-end
 
 local function drawStatus()
   local y = areaY + contentHeight
@@ -656,8 +763,15 @@ local function drawStatus()
 
   gpu.fill(areaX, y, areaW, 1, " ")
 
-  local state = readonly and " ТОЛЬКО ЧТЕНИЕ " or
-    (dirty and " ИЗМЕНЕНО " or " СОХРАНЕНО ")
+  local state
+
+  if readonly then
+    state = " ТОЛЬКО ЧТЕНИЕ "
+  elseif dirty then
+    state = " ИЗМЕНЕНО "
+  else
+    state = " СОХРАНЕНО "
+  end
 
   local position = string.format(
     " %d:%d ",
@@ -671,18 +785,19 @@ local function drawStatus()
     status = state .. " | " .. language:upper()
   end
 
-  local available = areaW -
-    unicode.wlen(position) -
-    unicode.wlen(state)
+  local available = math.max(
+    1,
+    areaW - displayWidth(position)
+  )
 
-  if unicode.wlen(status) > available then
-    status = unicode.wtrunc(status, math.max(1, available))
+  if displayWidth(status) > available then
+    status = unicode.wtrunc(status, available)
   end
 
   gpu.set(areaX, y, status)
 
   gpu.set(
-    areaX + areaW - unicode.wlen(position),
+    areaX + areaW - displayWidth(position),
     y,
     position
   )
@@ -700,10 +815,11 @@ local function drawFooter()
 
   gpu.fill(areaX, y, areaW, 1, " ")
 
-  local footer = " ^S Сохранить  ^W Выход  ^F Поиск  ^K Удалить  ^U Отмена  ^L Очистить "
+  local footer =
+    " ^S Сохранить  ^W Выход  ^F Поиск  ^K Удалить  ^U Отмена "
 
-  if unicode.wlen(footer) > areaW then
-    footer = unicode.wtrunc(footer, areaW + 1)
+  if displayWidth(footer) > areaW then
+    footer = unicode.wtrunc(footer, areaW)
   end
 
   gpu.set(areaX, y, footer)
@@ -736,12 +852,10 @@ local function redraw()
 
   local x, y = cursorPosition()
 
-  term.setCursor(
-    x + gutterWidth - 1,
-    y
-  )
-
+  term.setCursor(x, y)
   term.setCursorBlink(true)
+
+  screenDirty = false
 end
 
 -- =========================================================
@@ -755,40 +869,69 @@ local function saveFile()
   end
 
   if not fs.exists(parentPath) then
-    local ok, reason = fs.makeDirectory(parentPath)
+    local ok, createReason = fs.makeDirectory(parentPath)
 
     if not ok then
-      setStatus("Ошибка создания каталога: " .. tostring(reason))
+      setStatus(
+        "Ошибка создания каталога: " ..
+        tostring(createReason)
+      )
+
       return false
     end
   end
 
-  local file, reason = io.open(filename, "w")
+  local file, openReason = io.open(filename, "w")
 
   if not file then
-    setStatus("Ошибка сохранения: " .. tostring(reason))
+    setStatus(
+      "Ошибка открытия файла: " .. tostring(openReason)
+    )
+
     return false
   end
 
   local success, writeReason = pcall(function()
     for i = 1, #buffer do
-      file:write(buffer[i])
+      local result, reason = file:write(buffer[i])
+
+      if result == nil then
+        error(reason or "ошибка записи")
+      end
 
       if i < #buffer then
-        file:write("\n")
+        result, reason = file:write("\n")
+
+        if result == nil then
+          error(reason or "ошибка записи перевода строки")
+        end
       end
     end
   end)
 
-  local closeOk, closeReason = pcall(file.close, file)
+  local closeSuccess, closeResult, closeReason =
+    pcall(function()
+      return file:close()
+    end)
 
   if not success then
     setStatus("Ошибка записи: " .. tostring(writeReason))
     return false
   end
 
-  if not closeOk then
-    setStatus("Ошибка закрытия файла: " .. tostring(closeReason))
+  if not closeSuccess then
+    setStatus(
+      "Ошибка закрытия файла: " .. tostring(closeResult)
+    )
+
+    return false
+  end
+
+  if closeResult == nil and closeReason then
+    setStatus(
+      "Ошибка закрытия файла: " .. tostring(closeReason)
+    )
+
     return false
   end
 
@@ -807,37 +950,47 @@ end
 local function moveLeft()
   if cursorX > 1 then
     cursorX = cursorX - 1
+
   elseif cursorY > 1 then
     cursorY = cursorY - 1
-    cursorX = lineLength() + 1
+    cursorX = lineLength(line()) + 1
   end
+
+  invalidate()
 end
 
 local function moveRight()
-  if cursorX <= lineLength() then
+  if cursorX <= lineLength(line()) then
     cursorX = cursorX + 1
+
   elseif cursorY < #buffer then
     cursorY = cursorY + 1
     cursorX = 1
   end
+
+  invalidate()
 end
 
 local function moveUp()
   cursorY = math.max(1, cursorY - 1)
   clampCursor()
+  invalidate()
 end
 
 local function moveDown()
   cursorY = math.min(#buffer, cursorY + 1)
   clampCursor()
+  invalidate()
 end
 
 local function moveHome()
   cursorX = 1
+  invalidate()
 end
 
 local function moveEnd()
-  cursorX = lineLength() + 1
+  cursorX = lineLength(line()) + 1
+  invalidate()
 end
 
 -- =========================================================
@@ -845,24 +998,68 @@ end
 -- =========================================================
 
 local function insertText(value)
-  if readonly or not value or value == "" then
+  if readonly or type(value) ~= "string" or value == "" then
     return
+  end
+
+  value = value:gsub("\r\n", "\n")
+  value = value:gsub("\r", "\n")
+
+  if value:find("\n", 1, true) then
+    -- Многострочная вставка.
+    local parts = {}
+
+    for part in (value .. "\n"):gmatch("(.-)\n") do
+      parts[#parts + 1] = part
+    end
+
+    if #parts > 1 then
+      saveUndo()
+
+      local current = line()
+
+      local before = prefix(current, cursorX - 1)
+      local after = suffix(current, cursorX)
+
+      buffer[cursorY] = before .. parts[1]
+
+      for i = 2, #parts - 1 do
+        table.insert(
+          buffer,
+          cursorY + i - 1,
+          parts[i]
+        )
+      end
+
+      table.insert(
+        buffer,
+        cursorY + #parts - 1,
+        parts[#parts] .. after
+      )
+
+      cursorY = cursorY + #parts - 1
+      cursorX = lineLength(parts[#parts]) + 1
+
+      dirty = true
+      invalidate()
+
+      return
+    end
   end
 
   saveUndo()
 
   local current = line()
-  local index = unicode.len(
-    unicode.wtrunc(current, cursorX - 1)
-  ) + 1
 
-  local before = unicode.sub(current, 1, index - 1)
-  local after = unicode.sub(current, index)
+  local before = prefix(current, cursorX - 1)
+  local after = suffix(current, cursorX)
 
   buffer[cursorY] = before .. value .. after
 
-  cursorX = cursorX + unicode.wlen(value)
+  cursorX = cursorX + lineLength(value)
+
   dirty = true
+  invalidate()
 end
 
 -- =========================================================
@@ -877,12 +1074,9 @@ local function insertNewLine()
   saveUndo()
 
   local current = line()
-  local index = unicode.len(
-    unicode.wtrunc(current, cursorX - 1)
-  ) + 1
 
-  local before = unicode.sub(current, 1, index - 1)
-  local after = unicode.sub(current, index)
+  local before = prefix(current, cursorX - 1)
+  local after = suffix(current, cursorX)
 
   buffer[cursorY] = before
 
@@ -892,6 +1086,7 @@ local function insertNewLine()
   cursorX = 1
 
   dirty = true
+  invalidate()
 end
 
 -- =========================================================
@@ -907,21 +1102,20 @@ local function backspace()
     saveUndo()
 
     local current = line()
-    local index = unicode.len(
-      unicode.wtrunc(current, cursorX - 2)
-    ) + 1
 
-    buffer[cursorY] =
-      unicode.sub(current, 1, index - 1) ..
-      unicode.sub(current, index + 1)
+    local before = prefix(current, cursorX - 2)
+    local after = suffix(current, cursorX)
+
+    buffer[cursorY] = before .. after
 
     cursorX = cursorX - 1
+
     dirty = true
 
   elseif cursorY > 1 then
     saveUndo()
 
-    local previousLength = unicode.wlen(buffer[cursorY - 1])
+    local previousLength = lineLength(buffer[cursorY - 1])
 
     buffer[cursorY - 1] =
       buffer[cursorY - 1] .. buffer[cursorY]
@@ -933,6 +1127,8 @@ local function backspace()
 
     dirty = true
   end
+
+  invalidate()
 end
 
 -- =========================================================
@@ -944,17 +1140,15 @@ local function deleteCharacter()
     return
   end
 
-  if cursorX <= lineLength() then
+  if cursorX <= lineLength(line()) then
     saveUndo()
 
     local current = line()
-    local index = unicode.len(
-      unicode.wtrunc(current, cursorX - 1)
-    ) + 1
 
-    buffer[cursorY] =
-      unicode.sub(current, 1, index - 1) ..
-      unicode.sub(current, index + 1)
+    local before = prefix(current, cursorX - 1)
+    local after = suffix(current, cursorX + 1)
+
+    buffer[cursorY] = before .. after
 
     dirty = true
 
@@ -968,6 +1162,8 @@ local function deleteCharacter()
 
     dirty = true
   end
+
+  invalidate()
 end
 
 -- =========================================================
@@ -988,6 +1184,7 @@ local function deleteLine()
   end
 
   clampCursor()
+
   dirty = true
 
   setStatus("Строка удалена.")
@@ -1005,6 +1202,7 @@ local function clearFile()
   saveUndo()
 
   buffer = {""}
+
   cursorX = 1
   cursorY = 1
 
@@ -1018,55 +1216,11 @@ end
 -- =========================================================
 
 local function pasteClipboard(value)
-  if readonly then
+  if readonly or type(value) ~= "string" then
     return
   end
 
-  value = value:gsub("\r\n", "\n")
-  value = value:gsub("\r", "\n")
-
-  local parts = {}
-
-  for part in (value .. "\n"):gmatch("(.-)\n") do
-    parts[#parts + 1] = part
-  end
-
-  if #parts == 0 then
-    return
-  end
-
-  if #parts == 1 then
-    insertText(parts[1])
-    return
-  end
-
-  saveUndo()
-
-  local current = line()
-
-  local index = unicode.len(
-    unicode.wtrunc(current, cursorX - 1)
-  ) + 1
-
-  local before = unicode.sub(current, 1, index - 1)
-  local after = unicode.sub(current, index)
-
-  buffer[cursorY] = before .. parts[1]
-
-  for i = 2, #parts - 1 do
-    table.insert(buffer, cursorY + i - 1, parts[i])
-  end
-
-  table.insert(
-    buffer,
-    cursorY + #parts - 1,
-    parts[#parts] .. after
-  )
-
-  cursorY = cursorY + #parts - 1
-  cursorX = unicode.wlen(parts[#parts]) + 1
-
-  dirty = true
+  insertText(value)
 end
 
 -- =========================================================
@@ -1083,10 +1237,12 @@ local function findNext()
 
   for offset = 0, #buffer - 1 do
     local row = ((startY + offset - 1) % #buffer) + 1
+
     local searchStart = offset == 0 and startX or 1
 
-    local byteStart = unicode.len(
-      unicode.wtrunc(buffer[row], searchStart - 1)
+    local byteStart = #prefix(
+      buffer[row],
+      searchStart - 1
     ) + 1
 
     local position = buffer[row]:find(
@@ -1097,7 +1253,8 @@ local function findNext()
 
     if position then
       cursorY = row
-      cursorX = unicode.wlen(
+
+      cursorX = unicode.len(
         buffer[row]:sub(1, position - 1)
       ) + 1
 
@@ -1110,7 +1267,32 @@ local function findNext()
   end
 
   setStatus("Совпадений не найдено.")
+
   return false
+end
+
+-- =========================================================
+-- ВВОД ПОИСКОВОГО ЗАПРОСА
+-- =========================================================
+
+local function getControlLetter(char)
+  if type(char) ~= "number" then
+    return nil
+  end
+
+  if char >= 1 and char <= 26 then
+    return string.char(char + 96)
+  end
+
+  if char >= 65 and char <= 90 then
+    return string.char(char + 32)
+  end
+
+  if char >= 97 and char <= 122 then
+    return string.char(char)
+  end
+
+  return nil
 end
 
 local function searchPrompt()
@@ -1128,27 +1310,35 @@ local function searchPrompt()
 
     local prompt = " Поиск: " .. query
 
-    gpu.set(areaX, y, unicode.wtrunc(prompt, areaW + 1))
-
-    term.setCursor(
-      math.min(areaW, unicode.wlen(prompt) + 1),
-      contentHeight + 1
+    gpu.set(
+      areaX,
+      y,
+      unicode.wtrunc(prompt, areaW)
     )
+
+    local cursor = math.min(
+      areaW,
+      displayWidth(prompt) + 1
+    )
+
+    term.setCursor(areaX + cursor - 1, y)
 
     local event, address, a, b = term.pull()
 
-    if event == "clipboard" and address == term.keyboard() then
-      query = query .. tostring(a)
+    if event == "clipboard" and
+      address == term.keyboard() then
 
-    elseif event == "key_down" and address == term.keyboard() then
+      query = query .. tostring(a or "")
+
+    elseif event == "key_down" and
+      address == term.keyboard() then
+
       local char = a
       local code = b
 
       if code == keyboard.keys.enter then
         findText = query
-        if findNext() then
-          lastSearch = findText
-        end
+        findNext()
         return
 
       elseif code == keyboard.keys.esc then
@@ -1157,9 +1347,9 @@ local function searchPrompt()
       elseif code == keyboard.keys.back then
         query = unicode.sub(query, 1, -2)
 
-      elseif code == keyboard.keys.v and keyboard.isControlDown() then
-        -- Вставка осуществляется событием clipboard.
-      elseif not keyboard.isControl(char) then
+      elseif not keyboard.isControl(char) and
+        char and char ~= 0 then
+
         query = query .. unicode.char(char)
       end
     end
@@ -1172,7 +1362,7 @@ end
 
 local function closeEditor()
   if dirty and not readonly then
-    setStatus("Есть несохранённые изменения! Сохранить? Y/N")
+    setStatus("Несохранённые изменения! Сохранить? Y/N")
 
     while true do
       redraw()
@@ -1180,13 +1370,20 @@ local function closeEditor()
       local event, address, char, code = term.pull("key_down")
 
       if address == term.keyboard() then
-        if char == string.byte("y") or char == string.byte("Y") then
+        local key = getControlLetter(char)
+
+        if char == string.byte("y") or
+           char == string.byte("Y") or key == "y" then
+
           if saveFile() then
             running = false
           end
+
           return
 
-        elseif char == string.byte("n") or char == string.byte("N") then
+        elseif char == string.byte("n") or
+               char == string.byte("N") or key == "n" then
+
           running = false
           return
 
@@ -1207,10 +1404,9 @@ end
 
 local function onKeyDown(char, code)
   local control = keyboard.isControlDown()
+  local key = getControlLetter(char)
 
   if control then
-    local key = unicode.char(char):lower()
-
     if key == "s" then
       saveFile()
 
@@ -1259,16 +1455,19 @@ local function onKeyDown(char, code)
   elseif code == keyboard.keys.home then
     moveHome()
 
-  elseif code == keyboard.keys.ende then
+  elseif code == keyboard.keys["end"] or
+         code == keyboard.keys.ende then
     moveEnd()
 
   elseif code == keyboard.keys.pageUp then
     cursorY = math.max(1, cursorY - contentHeight)
     clampCursor()
+    invalidate()
 
   elseif code == keyboard.keys.pageDown then
     cursorY = math.min(#buffer, cursorY + contentHeight)
     clampCursor()
+    invalidate()
 
   elseif code == keyboard.keys.back then
     backspace()
@@ -1296,13 +1495,23 @@ end
 local function updateArea()
   areaX, areaY, areaW, areaH = term.getGlobalArea()
 
+  if not areaX or not areaY or
+     not areaW or not areaH then
+    return false
+  end
+
   if areaW < 20 or areaH < 5 then
     return false
   end
 
-  gutterWidth = math.max(4, #tostring(#buffer) + 2)
+  gutterWidth = math.max(
+    4,
+    #tostring(#buffer) + 2
+  )
 
-  contentHeight = areaH - 3
+  contentHeight = math.max(1, areaH - 3)
+
+  clampCursor()
 
   return true
 end
@@ -1312,11 +1521,11 @@ end
 -- =========================================================
 
 local function loadFile()
-  local file, reason = io.open(filename, "r")
+  local file, openReason = io.open(filename, "r")
 
   if not file then
     if fs.exists(filename) then
-      return false, reason
+      return false, openReason
     end
 
     buffer = {""}
@@ -1325,18 +1534,56 @@ local function loadFile()
     return true
   end
 
-  buffer = {}
+  -- Читаем содержимое одним запросом.
+  -- Не используем file:lines(), чтобы избежать
+  -- повторного закрытия потока при достижении EOF.
 
-  local success, loadReason = pcall(function()
-    for value in file:lines() do
-      buffer[#buffer + 1] = value
-    end
+  local readSuccess, content = pcall(function()
+    return file:read("*a")
   end)
 
-  file:close()
+  -- Закрываем файл ровно один раз.
+  local closeSuccess, closeResult, closeReason =
+    pcall(function()
+      return file:close()
+    end)
 
-  if not success then
-    return false, loadReason
+  if not readSuccess then
+    return false, content
+  end
+
+  if not closeSuccess then
+    return false, closeResult
+  end
+
+  if closeResult == nil and closeReason then
+    return false, closeReason
+  end
+
+  if type(content) ~= "string" then
+    return false, "не удалось прочитать содержимое файла"
+  end
+
+  -- Нормализация окончаний строк.
+  content = content:gsub("\r\n", "\n")
+  content = content:gsub("\r", "\n")
+
+  buffer = {}
+
+  local start = 1
+
+  while true do
+    local position = content:find("\n", start, true)
+
+    if not position then
+      buffer[#buffer + 1] = content:sub(start)
+      break
+    end
+
+    buffer[#buffer + 1] =
+      content:sub(start, position - 1)
+
+    start = position + 1
   end
 
   if #buffer == 0 then
@@ -1356,6 +1603,7 @@ if not loaded then
     tostring(loadReason),
     "\n"
   )
+
   return 1
 end
 
@@ -1365,8 +1613,6 @@ end
 
 local oldForeground = gpu.getForeground()
 local oldBackground = gpu.getBackground()
-
-term.setCursorBlink(false)
 
 local function finish()
   pcall(term.clear)
@@ -1390,42 +1636,44 @@ local success, editorError = pcall(function()
   setBackground(COLORS.background)
   setColor(COLORS.foreground)
 
+  term.setCursorBlink(false)
   term.clear()
 
   while running do
-    redraw()
+    if screenDirty then
+      redraw()
+    end
 
     local event, address, a, b, c = term.pull()
 
-    if event == "key_down" and address == term.keyboard() then
+    if event == "key_down" and
+      address == term.keyboard() then
+
       onKeyDown(a, b)
 
-    elseif event == "clipboard" and address == term.keyboard() then
+    elseif event == "clipboard" and
+      address == term.keyboard() then
+
       pasteClipboard(a)
 
-    elseif event == "scroll" and address == term.screen() then
+    elseif event == "scroll" and
+      address == term.screen() then
+
+      local oldY = cursorY
+
       cursorY = math.max(
         1,
         math.min(#buffer, cursorY - c * 3)
       )
 
-    elseif event == "touch" and address == term.screen() then
-      local x = a - areaX + 1
-      local y = b - areaY + 1
-
-      if y >= 1 and y <= contentHeight then
-        cursorY = y + scrollY
-
-        if x > gutterWidth then
-          cursorX = x - gutterWidth + scrollX
-        else
-          cursorX = 1
-        end
-
+      if oldY ~= cursorY then
         clampCursor()
+        invalidate()
       end
 
-    elseif event == "drag" and address == term.screen() then
+    elseif event == "touch" and
+      address == term.screen() then
+
       local x = a - areaX + 1
       local y = b - areaY + 1
 
@@ -1433,16 +1681,69 @@ local success, editorError = pcall(function()
         cursorY = y + scrollY
 
         if x > gutterWidth then
-          cursorX = x - gutterWidth + scrollX
+          local targetDisplayX =
+            x - gutterWidth + scrollX
+
+          local current = line()
+
+          cursorX = 1
+
+          while cursorX <= lineLength(current) do
+            local width = displayWidth(
+              prefix(current, cursorX)
+            )
+
+            if width >= targetDisplayX then
+              break
+            end
+
+            cursorX = cursorX + 1
+          end
         else
           cursorX = 1
         end
 
         clampCursor()
+        invalidate()
+      end
+
+    elseif event == "drag" and
+      address == term.screen() then
+
+      local x = a - areaX + 1
+      local y = b - areaY + 1
+
+      if y >= 1 and y <= contentHeight then
+        cursorY = y + scrollY
+
+        if x > gutterWidth then
+          local targetDisplayX =
+            x - gutterWidth + scrollX
+
+          local current = line()
+
+          cursorX = 1
+
+          while cursorX <= lineLength(current) do
+            if displayWidth(prefix(current, cursorX)) >=
+              targetDisplayX then
+              break
+            end
+
+            cursorX = cursorX + 1
+          end
+        else
+          cursorX = 1
+        end
+
+        clampCursor()
+        invalidate()
       end
 
     elseif event == "screen_resized" then
-      updateArea()
+      if updateArea() then
+        invalidate()
+      end
     end
   end
 end)
