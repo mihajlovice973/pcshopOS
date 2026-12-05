@@ -106,6 +106,8 @@ function buffer.new(mode, stream)
 
     stream = stream,
 
+    closeFunction = stream.close,
+
     bufferRead = "",
     bufferWrite = "",
 
@@ -113,6 +115,7 @@ function buffer.new(mode, stream)
     bufferMode = "full",
 
     readTimeout = math.huge
+    
   }
 
   -- Разбираем режим работы.
@@ -132,13 +135,6 @@ function buffer.new(mode, stream)
   -- При закрытии буферизованного объекта сначала сбрасываются
   -- данные, после чего закрывается исходный поток.
 
-  stream.close = setmetatable({
-    close = stream.close,
-    parent = result
-  }, {
-    __call = buffer.close
-  })
-
   return setmetatable(
     result,
     metatable
@@ -153,69 +149,41 @@ end
 --
 -- Функция также используется как __call для stream.close.
 
+
 function buffer:close()
-  -- Проверяем, вызвана ли функция непосредственно
-  -- для буферизованного объекта.
-  --
-  -- У буферизованного объекта getmetatable() возвращает
-  -- защищённое значение "file".
-
-  local meta = getmetatable(self)
-
-  if meta == metatable.__metatable then
-    return self.stream:close()
-  end
-
-  -- Вызов через обёртку исходного потока.
-  local parent = self.parent
-
-  if not parent then
+  if self.closed then
     return nil, "bad file descriptor"
   end
 
-  -- Повторное закрытие запрещено.
-  if parent.closed then
-    return nil, "bad file descriptor"
+  -- Сначала сбрасываем накопленные данные.
+  if self.mode.w or self.mode.a then
+    local result, reason = self:flush()
+
+    if not result then
+      return nil, reason or "ошибка записи"
+    end
   end
 
-  ---------------------------------------------------------------------------
-  -- Сброс буфера записи
-  ---------------------------------------------------------------------------
+  -- Помечаем поток закрытым.
+  self.closed = true
 
-  local flushResult
-  local flushReason
+  -- Получаем оригинальную функцию закрытия.
+  local closeFunction = self.closeFunction
 
-  if parent.mode.w or parent.mode.a then
-    flushResult, flushReason = parent:flush()
+  if type(closeFunction) ~= "function" then
+    return nil, "поток не поддерживает закрытие"
   end
 
-  ---------------------------------------------------------------------------
-  -- Закрытие буферизованного объекта
-  ---------------------------------------------------------------------------
+  -- Закрываем исходный поток.
+  local result, reason = closeFunction(self.stream)
 
-  parent.closed = true
-
-  ---------------------------------------------------------------------------
-  -- Закрытие исходного потока
-  ---------------------------------------------------------------------------
-
-  local closeResult, closeReason
-
-  if self.close then
-    closeResult, closeReason = self.close(parent.stream)
+  if result == nil and reason then
+    return nil, reason
   end
 
-  -- Ошибка закрытия исходного потока важнее ошибки сброса.
-  if closeResult == nil and closeReason then
-    return nil, closeReason
-  end
-
-  if flushResult == nil and flushReason then
-    return nil, flushReason
-  end
-
-  return closeResult
+  return result
 end
+
 
 -------------------------------------------------------------------------------
 -- Сброс буфера записи
