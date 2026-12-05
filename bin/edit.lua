@@ -1,1763 +1,1130 @@
+-- pcshopOS INSTALLER
+-- Красивый установщик pcshopOS для OpenComputers
+-- Совместимость: Lua 5.2
 
--- =========================================================
--- pcshopOS: EDIT — КОНСОЛЬНЫЙ РЕДАКТОР КОДА
--- =========================================================
--- Версия: 3.0.0
---
--- Возможности:
---   * Нумерация строк.
---   * Подсветка Lua, JSON и JavaScript.
---   * Автоматическое определение языка.
---   * Unicode и поддержка кириллицы.
---   * Поиск текста.
---   * Вставка из буфера обмена.
---   * Прокрутка мышью.
---   * Сохранение файлов.
---   * Отмена последнего действия.
---   * Удаление строк и содержимого.
---   * Защита несохранённых изменений.
---   * Перерисовка экрана по необходимости.
---   * Проверка ошибок файловых операций.
---
--- Управление:
---   Ctrl + S       Сохранить.
---   Ctrl + W       Выйти.
---   Ctrl + F       Найти.
---   Ctrl + G       Следующее совпадение.
---   Ctrl + K       Удалить строку.
---   Ctrl + U       Отменить действие.
---   Ctrl + L       Очистить файл.
---   Стрелки        Перемещение курсора.
---   Home / End     Начало / конец строки.
---   PageUp/Down    Прокрутка.
---
--- =========================================================
+local component = require("component")
+local filesystem = require("filesystem")
 
-local fs = require("filesystem")
-local keyboard = require("keyboard")
-local shell = require("shell")
-local term = require("term")
-local text = require("text")
+local OWNER = "mihajlovice973"
+local REPO = "pcshopOS"
+
+local API = "https://api.github.com/repos/"
+local RAW = "https://raw.githubusercontent.com/"
+
+local MAX_DOWNLOAD_SIZE = 10 * 1024 * 1024
+local FRAME = 0
+
+local gpu = component.isAvailable("gpu") and component.gpu or nil
 local unicode = require("unicode")
 
-local VERSION = "3.0.0"
-
--- =========================================================
--- ПРОВЕРКА ТЕРМИНАЛА
--- =========================================================
-
-if not term.isAvailable() then
-  io.stderr:write("edit: терминал недоступен.\n")
-  return 1
-end
-
-local gpu = term.gpu()
-
-if not gpu then
-  io.stderr:write("edit: графический адаптер недоступен.\n")
-  return 1
-end
-
-local args, options, reason = shell.parse(...)
-
-if not args then
-  io.stderr:write("edit: ", tostring(reason), "\n")
-  return 1
-end
-
-if options.help then
-  io.write([[
-Использование:
-  edit [ОПЦИИ] <ФАЙЛ>
-
-Опции:
-  -h, --help       Показать справку.
-  -v, --version    Показать версию.
-  -r               Открыть только для чтения.
-
-Горячие клавиши:
-  Ctrl+S       Сохранить файл.
-  Ctrl+W       Выйти.
-  Ctrl+F       Поиск.
-  Ctrl+G       Следующее совпадение.
-  Ctrl+K       Удалить строку.
-  Ctrl+U       Отменить действие.
-  Ctrl+L       Очистить файл.
-
-Поддерживаемые языки:
-  Lua, JSON, JavaScript, обычный текст.
-]])
-  return 0
-end
-
-if options.version then
-  io.write("pcshopOS EDIT, версия ", VERSION, "\n")
-  return 0
-end
-
-if #args == 0 then
-  io.stderr:write("Использование: edit <имя_файла>\n")
-  return 1
-end
-
-local filename = shell.resolve(args[1])
-local parentPath = fs.path(filename)
-
-if fs.exists(parentPath) and not fs.isDirectory(parentPath) then
-  io.stderr:write("edit: родительский путь не является каталогом.\n")
-  return 1
-end
-
-if fs.isDirectory(filename) then
-  io.stderr:write("edit: указанный путь является каталогом.\n")
-  return 1
-end
-
-local fileSystem = fs.get(filename)
-
-local readonly = options.r or
-  (fileSystem ~= nil and fileSystem.isReadOnly())
-
-if not fileSystem and not fs.exists(filename) then
-  local parentFS = fs.get(parentPath)
-
-  if parentFS and parentFS.isReadOnly() then
-    readonly = true
-  end
-end
-
-if not fs.exists(filename) and readonly then
-  io.stderr:write("edit: файловая система доступна только для чтения.\n")
-  return 1
-end
-
--- =========================================================
--- ЦВЕТОВАЯ ПАЛИТРА
--- =========================================================
-
+-- Цветовая палитра pcshopOS
 local COLORS = {
-  background = 0x10141D,
-  foreground = 0xD6DEEB,
+  background = 0x080D18,
+  panel = 0x111B2D,
+  panelLight = 0x192842,
+  border = 0x263D5C,
 
-  header = 0x182333,
-  headerText = 0x67D9EF,
+  white = 0xEAF2FF,
+  gray = 0x899AB5,
+  muted = 0x536782,
 
-  gutter = 0x151D29,
-  lineNumber = 0x62758B,
-  currentLine = 0x233349,
+  blue = 0x36A3FF,
+  cyan = 0x36E0D0,
+  purple = 0xA77BFF,
 
-  status = 0x1B2939,
-  statusText = 0xA9D6E5,
+  green = 0x48D597,
+  yellow = 0xFFD166,
+  red = 0xFF647C,
 
-  keyword = 0xC792EA,
-  string = 0xC3E88D,
-  number = 0xF78C6C,
-  comment = 0x637777,
-  functionName = 0x82AAFF,
-  operator = 0x89DDFF,
-  boolean = 0xFFCB6B,
-  punctuation = 0xB0BEC5,
-
-  selection = 0x334A65,
-  search = 0xE5C07B,
-  error = 0xFF6B6B,
-  success = 0xA6E3A1
+  barBackground = 0x26364F
 }
 
--- =========================================================
--- СОСТОЯНИЕ РЕДАКТОРА
--- =========================================================
+local UI = {
+  width = 80,
+  height = 25,
+  enabled = false
+}
 
-local buffer = {""}
-
-local running = true
-local dirty = false
-local screenDirty = true
-
-local cursorX = 1
-local cursorY = 1
-
--- cursorX — позиция в символах Unicode.
--- scrollX — горизонтальное смещение в экранных ячейках.
-
-local scrollX = 0
-local scrollY = 0
-
-local undoStack = {}
-local MAX_UNDO = 30
-
-local findText = ""
-local lastSearch = ""
-
-local language = "text"
-
-local areaX, areaY, areaW, areaH
-local gutterWidth = 5
-local contentHeight = 1
-
-local statusMessage = ""
-
--- =========================================================
--- ОПРЕДЕЛЕНИЕ ЯЗЫКА
--- =========================================================
-
-local extension = filename:match("%.([^%.]+)$")
-
-if extension then
-  extension = extension:lower()
-end
-
-if extension == "lua" then
-  language = "lua"
-elseif extension == "json" then
-  language = "json"
-elseif extension == "js" or
-       extension == "mjs" or
-       extension == "cjs" then
-  language = "javascript"
-end
-
--- =========================================================
--- ОБНОВЛЕНИЕ ЭКРАНА
--- =========================================================
-
-local function invalidate()
-  screenDirty = true
-end
-
-local function setColor(color)
-  gpu.setForeground(color)
-end
-
-local function setBackground(color)
-  gpu.setBackground(color)
-end
-
-local function writeAt(x, y, value, color, background)
-  if not value or value == "" then
-    return
-  end
-
-  if color then
-    setColor(color)
-  end
-
-  if background then
-    setBackground(background)
-  end
-
-  gpu.set(x, y, value)
-end
-
-local function setStatus(message)
-  statusMessage = tostring(message or "")
-  invalidate()
-end
-
--- =========================================================
+--------------------------------------------------
 -- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
--- =========================================================
+--------------------------------------------------
 
-local function line()
-  return buffer[cursorY] or ""
-end
-
-local function lineLength(value)
-  return unicode.len(value or "")
-end
-
-local function displayWidth(value)
-  return unicode.wlen(value or "")
-end
-
-local function prefix(value, count)
-  return unicode.sub(value or "", 1, count)
-end
-
-local function suffix(value, start)
-  return unicode.sub(value or "", start)
-end
-
-local function clampCursor()
-  if #buffer == 0 then
-    buffer[1] = ""
-  end
-
-  cursorY = math.max(1, math.min(#buffer, cursorY))
-
-  cursorX = math.max(
-    1,
-    math.min(lineLength(line()) + 1, cursorX)
-  )
-end
-
-local function cursorDisplayX()
-  return displayWidth(
-    prefix(line(), cursorX - 1)
-  ) + 1
-end
-
-local function updateViewport()
-  clampCursor()
-
-  local visibleHeight = math.max(1, contentHeight)
-  local visibleWidth = math.max(1, areaW - gutterWidth)
-
-  if cursorY <= scrollY then
-    scrollY = cursorY - 1
-  elseif cursorY > scrollY + visibleHeight then
-    scrollY = cursorY - visibleHeight
-  end
-
-  local displayX = cursorDisplayX()
-
-  if displayX <= scrollX then
-    scrollX = displayX - 1
-  elseif displayX > scrollX + visibleWidth then
-    scrollX = displayX - visibleWidth
-  end
-
-  scrollX = math.max(0, scrollX)
-  scrollY = math.max(0, scrollY)
-end
-
-local function cursorPosition()
-  return areaX + gutterWidth + cursorDisplayX() - scrollX - 1,
-         areaY + cursorY - scrollY - 1
-end
-
--- =========================================================
--- ИСТОРИЯ ИЗМЕНЕНИЙ
--- =========================================================
-
-local function saveUndo()
-  local snapshot = {}
-
-  for i = 1, #buffer do
-    snapshot[i] = buffer[i]
-  end
-
-  undoStack[#undoStack + 1] = {
-    buffer = snapshot,
-    x = cursorX,
-    y = cursorY
-  }
-
-  if #undoStack > MAX_UNDO then
-    table.remove(undoStack, 1)
-  end
-end
-
-local function undo()
-  local previous = table.remove(undoStack)
-
-  if not previous then
+local function safeCall(fn, ...)
+  if type(fn) ~= "function" then
     return false
   end
 
-  buffer = previous.buffer
-  cursorX = previous.x
-  cursorY = previous.y
-
-  dirty = true
-
-  clampCursor()
-  invalidate()
-
-  return true
+  return pcall(fn, ...)
 end
 
--- =========================================================
--- ПОДСВЕТКА СИНТАКСИСА
--- =========================================================
+local function textWidth(value)
+  value = tostring(value or "")
 
-local luaKeywords = {
-  ["and"] = true,
-  ["break"] = true,
-  ["do"] = true,
-  ["else"] = true,
-  ["elseif"] = true,
-  ["end"] = true,
-  ["false"] = true,
-  ["for"] = true,
-  ["function"] = true,
-  ["goto"] = true,
-  ["if"] = true,
-  ["in"] = true,
-  ["local"] = true,
-  ["nil"] = true,
-  ["not"] = true,
-  ["or"] = true,
-  ["repeat"] = true,
-  ["return"] = true,
-  ["then"] = true,
-  ["true"] = true,
-  ["until"] = true,
-  ["while"] = true
-}
+  local ok, result = pcall(unicode.wlen, value)
 
-local jsKeywords = {
-  ["async"] = true,
-  ["await"] = true,
-  ["break"] = true,
-  ["case"] = true,
-  ["catch"] = true,
-  ["class"] = true,
-  ["const"] = true,
-  ["continue"] = true,
-  ["debugger"] = true,
-  ["default"] = true,
-  ["delete"] = true,
-  ["do"] = true,
-  ["else"] = true,
-  ["export"] = true,
-  ["extends"] = true,
-  ["false"] = true,
-  ["finally"] = true,
-  ["for"] = true,
-  ["from"] = true,
-  ["function"] = true,
-  ["if"] = true,
-  ["import"] = true,
-  ["in"] = true,
-  ["instanceof"] = true,
-  ["let"] = true,
-  ["new"] = true,
-  ["null"] = true,
-  ["of"] = true,
-  ["return"] = true,
-  ["static"] = true,
-  ["super"] = true,
-  ["switch"] = true,
-  ["this"] = true,
-  ["throw"] = true,
-  ["true"] = true,
-  ["try"] = true,
-  ["typeof"] = true,
-  ["undefined"] = true,
-  ["var"] = true,
-  ["void"] = true,
-  ["while"] = true,
-  ["yield"] = true
-}
-
-local function isDigit(char)
-  return char ~= "" and char:match("%d") ~= nil
-end
-
-local function isIdentifierStart(char)
-  return char ~= "" and char:match("[%a_$]") ~= nil
-end
-
-local function isIdentifier(char)
-  return char ~= "" and char:match("[%w_$]") ~= nil
-end
-
-local function tokenize(source)
-  local tokens = {}
-  local position = 1
-  local length = #source
-
-  local function add(value, color)
-    if value ~= "" then
-      tokens[#tokens + 1] = {
-        value = value,
-        color = color
-      }
-    end
+  if ok and type(result) == "number" then
+    return result
   end
 
-  while position <= length do
-    local char = source:sub(position, position)
-    local nextChar = source:sub(position + 1, position + 1)
-
-    -- Пробелы.
-    if char:match("%s") then
-      local start = position
-
-      repeat
-        position = position + 1
-      until position > length or
-        not source:sub(position, position):match("%s")
-
-      add(
-        source:sub(start, position - 1),
-        COLORS.foreground
-      )
-
-    -- Комментарии Lua.
-    elseif language == "lua" and
-      char == "-" and nextChar == "-" then
-
-      add(source:sub(position), COLORS.comment)
-      break
-
-    -- Комментарии JavaScript.
-    elseif language == "javascript" and
-      char == "/" and nextChar == "/" then
-
-      add(source:sub(position), COLORS.comment)
-      break
-
-    elseif language == "javascript" and
-      char == "/" and nextChar == "*" then
-
-      local finish = source:find("*/", position + 2, true)
-
-      if finish then
-        add(
-          source:sub(position, finish + 1),
-          COLORS.comment
-        )
-
-        position = finish + 2
-      else
-        add(source:sub(position), COLORS.comment)
-        break
-      end
-
-    -- Строки.
-    elseif char == '"' or char == "'" or
-      (language == "javascript" and char == "`") then
-
-      local quote = char
-      local start = position
-
-      position = position + 1
-
-      while position <= length do
-        local current = source:sub(position, position)
-
-        if current == "\\" then
-          position = position + 2
-        elseif current == quote then
-          position = position + 1
-          break
-        else
-          position = position + 1
-        end
-      end
-
-      add(
-        source:sub(start, math.min(position - 1, length)),
-        COLORS.string
-      )
-
-    -- Числа.
-    elseif isDigit(char) then
-      local start = position
-
-      position = position + 1
-
-      while position <= length do
-        local current = source:sub(position, position)
-
-        if current:match("[%w%.]") then
-          position = position + 1
-        else
-          break
-        end
-      end
-
-      add(
-        source:sub(start, position - 1),
-        COLORS.number
-      )
-
-    -- Идентификаторы.
-    elseif isIdentifierStart(char) then
-      local start = position
-
-      position = position + 1
-
-      while position <= length and
-        isIdentifier(source:sub(position, position)) do
-        position = position + 1
-      end
-
-      local word = source:sub(start, position - 1)
-      local color = COLORS.foreground
-
-      if language == "lua" and luaKeywords[word] then
-        color = COLORS.keyword
-
-      elseif language == "javascript" and jsKeywords[word] then
-        color = COLORS.keyword
-
-      elseif language == "json" then
-        if word == "true" or
-           word == "false" or
-           word == "null" then
-          color = COLORS.boolean
-        end
-      end
-
-      if color == COLORS.foreground and
-        source:sub(position):match("^%s*%(") then
-        color = COLORS.functionName
-      end
-
-      add(word, color)
-
-    -- Остальные символы.
-    else
-      local color = COLORS.punctuation
-
-      if char:match("[=+*/<>!%-%%%^~]") then
-        color = COLORS.operator
-      elseif char == ":" and language == "json" then
-        color = COLORS.operator
-      end
-
-      add(char, color)
-      position = position + 1
-    end
-  end
-
-  return tokens
+  return #value
 end
 
--- =========================================================
--- ОТРИСОВКА ПОДСВЕТКИ
--- =========================================================
+local function cutText(value, width)
+  value = tostring(value or "")
 
-local function drawHighlightedLine(x, y, width, source)
-  local tokens = tokenize(source)
-
-  local visibleStart = scrollX + 1
-  local visibleEnd = scrollX + width
-
-  local currentPosition = 1
-
-  for i = 1, #tokens do
-    local token = tokens[i]
-    local value = token.value
-
-    local tokenWidth = displayWidth(value)
-
-    local tokenStart = currentPosition
-    local tokenEnd = currentPosition + tokenWidth - 1
-
-    if tokenEnd >= visibleStart and
-       tokenStart <= visibleEnd then
-
-      local skip = math.max(0, visibleStart - tokenStart)
-      local shown = unicode.sub(value, skip + 1)
-
-      local remaining =
-        visibleEnd - math.max(tokenStart, visibleStart) + 1
-
-      if displayWidth(shown) > remaining then
-        shown = unicode.wtrunc(shown, remaining)
-      end
-
-      local drawX =
-        x + math.max(tokenStart, visibleStart) - visibleStart
-
-      if shown ~= "" then
-        writeAt(
-          drawX,
-          y,
-          shown,
-          token.color,
-          nil
-        )
-      end
-    end
-
-    currentPosition = tokenEnd + 1
+  if width <= 0 then
+    return ""
   end
+
+  if textWidth(value) <= width then
+    return value
+  end
+
+  if width <= 3 then
+    return unicode.sub(value, 1, width)
+  end
+
+  return unicode.sub(value, 1, width - 3) .. "..."
 end
 
--- =========================================================
--- ОТРИСОВКА СТРОК
--- =========================================================
+local function centerText(value, width)
+  value = tostring(value or "")
 
-local function drawLine(index)
-  local visibleRow = index - scrollY
+  local length = textWidth(value)
 
-  if visibleRow < 1 or visibleRow > contentHeight then
+  if length >= width then
+    return cutText(value, width)
+  end
+
+  local left = math.floor((width - length) / 2)
+
+  return string.rep(" ", left) .. value
+end
+
+local function log(message)
+  print("[pcshopOS] " .. tostring(message))
+end
+
+--------------------------------------------------
+-- ГРАФИЧЕСКИЙ ИНТЕРФЕЙС
+--------------------------------------------------
+
+local function initUI()
+  if not gpu then
+    UI.enabled = false
     return
   end
 
-  local y = areaY + visibleRow - 1
-  local current = index == cursorY
+  local ok, width, height = pcall(gpu.getResolution)
 
-  setBackground(current and
-    COLORS.currentLine or COLORS.background)
+  if not ok or not width or not height then
+    UI.enabled = false
+    return
+  end
 
-  gpu.fill(areaX, y, areaW, 1, " ")
+  UI.width = width
+  UI.height = height
+  UI.enabled = width >= 40 and height >= 15
 
-  -- Номер строки.
-  setBackground(COLORS.gutter)
-
-  setColor(current and
-    COLORS.headerText or COLORS.lineNumber)
-
-  local number = tostring(index)
-
-  number = text.padLeft(
-    number,
-    math.max(1, gutterWidth - 1)
-  )
-
-  gpu.set(areaX, y, number .. " ")
-
-  -- Содержимое.
-  setBackground(current and
-    COLORS.currentLine or COLORS.background)
-
-  drawHighlightedLine(
-    areaX + gutterWidth,
-    y,
-    areaW - gutterWidth,
-    buffer[index] or ""
-  )
+  if UI.enabled then
+    pcall(gpu.setBackground, COLORS.background)
+    pcall(gpu.setForeground, COLORS.white)
+    pcall(gpu.fill, 1, 1, width, height, " ")
+  end
 end
 
--- =========================================================
--- ВЕРХНЯЯ ПАНЕЛЬ
--- =========================================================
+local function setColor(foreground, background)
+  if not UI.enabled then
+    return
+  end
 
-local function drawHeader()
-  setBackground(COLORS.header)
-  setColor(COLORS.headerText)
+  if foreground then
+    pcall(gpu.setForeground, foreground)
+  end
 
-  gpu.fill(areaX, areaY - 1, areaW, 1, " ")
+  if background then
+    pcall(gpu.setBackground, background)
+  end
+end
 
-  local title = " pcshopOS EDIT "
-  local fileName = fs.name(filename)
+local function drawText(x, y, value, foreground, background, maxWidth)
+  if not UI.enabled then
+    return
+  end
 
-  local info = " " .. fileName ..
-    (dirty and " * " or " ")
+  if y < 1 or y > UI.height then
+    return
+  end
 
-  local lang = " " .. language:upper() .. " "
+  value = tostring(value or "")
 
-  gpu.set(areaX, areaY - 1, title)
+  if maxWidth then
+    value = cutText(value, maxWidth)
+  end
 
-  local infoWidth =
-    displayWidth(info) + displayWidth(lang)
+  setColor(foreground or COLORS.white, background or COLORS.background)
 
-  local infoX = areaX + areaW - infoWidth
+  pcall(gpu.set, x, y, value)
+end
 
-  if infoX > areaX + displayWidth(title) then
-    gpu.set(infoX, areaY - 1, info)
+local function fill(x, y, width, height, char, background, foreground)
+  if not UI.enabled then
+    return
+  end
 
-    gpu.set(
-      infoX + displayWidth(info),
-      areaY - 1,
-      lang
+  if width <= 0 or height <= 0 then
+    return
+  end
+
+  setColor(foreground or COLORS.white, background or COLORS.background)
+
+  pcall(gpu.fill, x, y, width, height, char or " ")
+end
+
+local function drawPanel(x, y, width, height)
+  if not UI.enabled then
+    return
+  end
+
+  fill(x, y, width, height, " ", COLORS.panel)
+
+  setColor(COLORS.border, COLORS.panel)
+
+  local horizontal = string.rep("-", math.max(0, width - 2))
+
+  pcall(gpu.set, x, y, "+" .. horizontal .. "+")
+  pcall(gpu.set, x, y + height - 1, "+" .. horizontal .. "+")
+
+  for line = y + 1, y + height - 2 do
+    pcall(gpu.set, x, line, "|")
+    pcall(gpu.set, x + width - 1, line, "|")
+  end
+end
+
+local function drawBackground()
+  if not UI.enabled then
+    return
+  end
+
+  fill(1, 1, UI.width, UI.height, " ", COLORS.background)
+
+  -- Декоративные линии
+  for y = 2, UI.height, 4 do
+    drawText(
+      2,
+      y,
+      string.rep(".", math.max(1, UI.width - 2)),
+      COLORS.muted,
+      COLORS.background
+    )
+  end
+
+  -- Декоративные элементы
+  local symbols = {".", "+", "*", "o"}
+  local count = math.min(18, math.floor(UI.width / 4))
+
+  for i = 1, count do
+    local x = ((i * 17 + FRAME * 3) % math.max(1, UI.width - 4)) + 2
+    local y = ((i * 7 + FRAME) % math.max(1, UI.height - 2)) + 2
+
+    drawText(
+      x,
+      y,
+      symbols[(i % #symbols) + 1],
+      i % 2 == 0 and COLORS.border or COLORS.muted,
+      COLORS.background
     )
   end
 end
 
--- =========================================================
--- СТАТУСНАЯ ПАНЕЛЬ
--- =========================================================
+local function getPanel()
+  local width = math.min(68, UI.width - 4)
+  local height = math.min(19, UI.height - 4)
 
-local function drawStatus()
-  local y = areaY + contentHeight
+  return {
+    x = math.floor((UI.width - width) / 2) + 1,
+    y = math.floor((UI.height - height) / 2) + 1,
+    width = width,
+    height = height
+  }
+end
 
-  setBackground(COLORS.status)
-  setColor(COLORS.statusText)
-
-  gpu.fill(areaX, y, areaW, 1, " ")
-
-  local state
-
-  if readonly then
-    state = " ТОЛЬКО ЧТЕНИЕ "
-  elseif dirty then
-    state = " ИЗМЕНЕНО "
-  else
-    state = " СОХРАНЕНО "
+local function drawProgressBar(x, y, width, progress, total)
+  if not UI.enabled then
+    return
   end
 
-  local position = string.format(
-    " %d:%d ",
-    cursorY,
-    cursorX
-  )
+  total = math.max(1, tonumber(total) or 1)
+  progress = math.max(0, math.min(progress or 0, total))
 
-  local status = statusMessage
+  local ratio = progress / total
+  local filled = math.floor(width * ratio)
 
-  if status == "" then
-    status = state .. " | " .. language:upper()
+  fill(x, y, width, 1, " ", COLORS.barBackground)
+
+  if filled > 0 then
+    fill(x, y, filled, 1, " ", COLORS.blue)
   end
 
-  local available = math.max(
-    1,
-    areaW - displayWidth(position)
-  )
+  local percent = math.floor(ratio * 100)
 
-  if displayWidth(status) > available then
-    status = unicode.wtrunc(status, available)
-  end
-
-  gpu.set(areaX, y, status)
-
-  gpu.set(
-    areaX + areaW - displayWidth(position),
+  drawText(
+    x + width + 2,
     y,
-    position
+    tostring(percent) .. "%",
+    COLORS.cyan,
+    COLORS.panel
   )
 end
 
--- =========================================================
--- НИЖНЯЯ ПАНЕЛЬ
--- =========================================================
+local function drawScreen(data)
+  data = data or {}
 
-local function drawFooter()
-  local y = areaY + contentHeight + 1
+  FRAME = FRAME + 1
 
-  setBackground(COLORS.header)
-  setColor(COLORS.headerText)
-
-  gpu.fill(areaX, y, areaW, 1, " ")
-
-  local footer =
-    " ^S Сохранить  ^W Выход  ^F Поиск  ^K Удалить  ^U Отмена "
-
-  if displayWidth(footer) > areaW then
-    footer = unicode.wtrunc(footer, areaW)
+  if not UI.enabled then
+    return
   end
 
-  gpu.set(areaX, y, footer)
+  drawBackground()
+
+  local panel = getPanel()
+
+  drawPanel(panel.x, panel.y, panel.width, panel.height)
+
+  local center = panel.x + math.floor(panel.width / 2)
+
+  -- Заголовок
+  drawText(
+    center - 5,
+    panel.y + 1,
+    "pcshopOS",
+    COLORS.blue,
+    COLORS.panel
+  )
+
+  drawText(
+    center - 12,
+    panel.y + 2,
+    "INSTALLATION SYSTEM",
+    COLORS.gray,
+    COLORS.panel
+  )
+
+  fill(
+    panel.x + 3,
+    panel.y + 4,
+    panel.width - 6,
+    1,
+    "-",
+    COLORS.border
+  )
+
+  -- Анимированный индикатор
+  local animation = {
+    "[        ]",
+    "[=       ]",
+    "[==      ]",
+    "[===     ]",
+    "[====    ]",
+    "[=====   ]",
+    "[======  ]",
+    "[======= ]",
+    "[========]",
+    "[ =======]",
+    "[  ======]",
+    "[   =====]",
+    "[    ====]",
+    "[     ===]",
+    "[      ==]",
+    "[       =]"
+  }
+
+  local spinner = animation[(FRAME % #animation) + 1]
+
+  drawText(
+    panel.x + 4,
+    panel.y + 6,
+    spinner,
+    COLORS.cyan,
+    COLORS.panel
+  )
+
+  drawText(
+    panel.x + 16,
+    panel.y + 6,
+    data.title or "Подготовка установщика...",
+    COLORS.white,
+    COLORS.panel,
+    panel.width - 21
+  )
+
+  drawText(
+    panel.x + 4,
+    panel.y + 8,
+    data.status or "Ожидание...",
+    COLORS.gray,
+    COLORS.panel,
+    panel.width - 8
+  )
+
+  drawText(
+    panel.x + 4,
+    panel.y + 10,
+    data.detail or "",
+    COLORS.muted,
+    COLORS.panel,
+    panel.width - 8
+  )
+
+  local barWidth = math.max(10, panel.width - 19)
+
+  drawProgressBar(
+    panel.x + 4,
+    panel.y + 12,
+    barWidth,
+    data.progress or 0,
+    data.total or 1
+  )
+
+  drawText(
+    panel.x + 4,
+    panel.y + 14,
+    "Загружено: " .. tostring(data.installed or 0),
+    COLORS.green,
+    COLORS.panel
+  )
+
+  drawText(
+    panel.x + 25,
+    panel.y + 14,
+    "Ошибок: " .. tostring(data.errors or 0),
+    (data.errors or 0) > 0 and COLORS.red or COLORS.gray,
+    COLORS.panel
+  )
+
+  fill(
+    panel.x + 3,
+    panel.y + panel.height - 3,
+    panel.width - 6,
+    1,
+    "-",
+    COLORS.border
+  )
+
+  drawText(
+    center - 13,
+    panel.y + panel.height - 2,
+    "pcshopOS  |  GitHub Installer",
+    COLORS.muted,
+    COLORS.panel
+  end
+
+local function updateScreen(data)
+  if UI.enabled then
+    drawScreen(data)
+  end
 end
 
--- =========================================================
--- ПОЛНАЯ ОТРИСОВКА
--- =========================================================
+local function showMessage(title, message, color)
+  if not UI.enabled then
+    log(title .. ": " .. message)
+    return
+  end
 
-local function redraw()
-  updateViewport()
+  drawScreen({
+    title = title,
+    status = message,
+    detail = "",
+    progress = 1,
+    total = 1
+  })
 
-  drawHeader()
+  local panel = getPanel()
 
-  for row = 1, contentHeight do
-    local index = row + scrollY
+  drawText(
+    panel.x + 4,
+    panel.y + 10,
+    "Нажми Enter для продолжения",
+    color or COLORS.cyan,
+    COLORS.panel
+  )
+end
 
-    if index <= #buffer then
-      drawLine(index)
-    else
-      local y = areaY + row - 1
+--------------------------------------------------
+-- JSON-ПАРСЕР
+--------------------------------------------------
 
-      setBackground(COLORS.background)
-      gpu.fill(areaX, y, areaW, 1, " ")
+local function decodeJSON(source)
+  if type(source) ~= "string" then
+    error("Ожидалась строка JSON")
+  end
+
+  local position = 1
+
+  local function skipWhitespace()
+    while position <= #source
+      and source:sub(position, position):match("%s") do
+      position = position + 1
     end
   end
 
-  drawStatus()
-  drawFooter()
+  local parseValue
 
-  local x, y = cursorPosition()
+  local function parseString()
+    if source:sub(position, position) ~= '"' then
+      error("Ожидалась JSON-строка")
+    end
 
-  term.setCursor(x, y)
-  term.setCursorBlink(true)
+    position = position + 1
 
-  screenDirty = false
+    local output = {}
+
+    while position <= #source do
+      local char = source:sub(position, position)
+      position = position + 1
+
+      if char == '"' then
+        return table.concat(output)
+      end
+
+      if char == "\\" then
+        local escaped = source:sub(position, position)
+        position = position + 1
+
+        local replacements = {
+          ['"'] = '"',
+          ["\\"] = "\\",
+          ["/"] = "/",
+          ["b"] = "\b",
+          ["f"] = "\f",
+          ["n"] = "\n",
+          ["r"] = "\r",
+          ["t"] = "\t"
+        }
+
+        if escaped == "u" then
+          local hex = source:sub(position, position + 3)
+
+          if not hex:match("^%x%x%x%x$") then
+            error("Некорректная Unicode-последовательность JSON")
+          end
+
+          position = position + 4
+
+          local code = tonumber(hex, 16)
+
+          if code and code < 128 then
+            output[#output + 1] = string.char(code)
+          else
+            output[#output + 1] = "?"
+          end
+        else
+          output[#output + 1] = replacements[escaped] or escaped
+        end
+      else
+        output[#output + 1] = char
+      end
+    end
+
+    error("Незакрытая JSON-строка")
+  end
+
+  parseValue = function()
+    skipWhitespace()
+
+    local char = source:sub(position, position)
+
+    if char == '"' then
+      return parseString()
+    end
+
+    if char == "{" then
+      position = position + 1
+
+      local object = {}
+
+      skipWhitespace()
+
+      if source:sub(position, position) == "}" then
+        position = position + 1
+        return object
+      end
+
+      while true do
+        skipWhitespace()
+
+        local key = parseString()
+
+        skipWhitespace()
+
+        if source:sub(position, position) ~= ":" then
+          error("Ожидалось двоеточие в JSON")
+        end
+
+        position = position + 1
+
+        object[key] = parseValue()
+
+        skipWhitespace()
+
+        local separator = source:sub(position, position)
+        position = position + 1
+
+        if separator == "}" then
+          break
+        end
+
+        if separator ~= "," then
+          error("Некорректный объект JSON")
+        end
+      end
+
+      return object
+    end
+
+    if char == "[" then
+      position = position + 1
+
+      local array = {}
+
+      skipWhitespace()
+
+      if source:sub(position, position) == "]" then
+        position = position + 1
+        return array
+      end
+
+      while true do
+        array[#array + 1] = parseValue()
+
+        skipWhitespace()
+
+        local separator = source:sub(position, position)
+        position = position + 1
+
+        if separator == "]" then
+          break
+        end
+
+        if separator ~= "," then
+          error("Некорректный массив JSON")
+        end
+      end
+
+      return array
+    end
+
+    local rest = source:sub(position)
+
+    if rest:match("^true") then
+      position = position + 4
+      return true
+    end
+
+    if rest:match("^false") then
+      position = position + 5
+      return false
+    end
+
+    if rest:match("^null") then
+      position = position + 4
+      return nil
+    end
+
+    local number = rest:match(
+      "^-?%d+%.?%d*[eE]?[+-]?%d*"
+    )
+
+    if number and number ~= "" then
+      position = position + #number
+      return tonumber(number)
+    end
+
+    error("Неизвестное значение JSON")
+  end
+
+  local result = parseValue()
+
+  skipWhitespace()
+
+  if position <= #source then
+    error("Лишние данные после JSON")
+  end
+
+  return result
 end
 
--- =========================================================
--- СОХРАНЕНИЕ ФАЙЛА
--- =========================================================
+--------------------------------------------------
+-- КОДИРОВАНИЕ URL
+--------------------------------------------------
 
-local function saveFile()
-  if readonly then
-    setStatus("Ошибка: файл доступен только для чтения.")
+local function encodePath(path)
+  return (path:gsub("([^%w%-%_%.%~/])", function(char)
+    return string.format("%%%02X", char:byte())
+  end))
+end
+
+local function encodeBranch(branch)
+  return (branch:gsub("([^%w%-%_%.~])", function(char)
+    return string.format("%%%02X", char:byte())
+  end))
+end
+
+--------------------------------------------------
+-- ЗАГРУЗКА ИЗ ИНТЕРНЕТА
+--------------------------------------------------
+
+local function download(url, callback)
+  local internet = component.internet
+
+  if not internet then
+    return nil, "Интернет-компонент недоступен"
+  end
+
+  local ok, handle = pcall(function()
+    return internet.request(url, nil, {
+      ["User-Agent"] = "pcshopOS-Installer",
+      ["Accept"] = "application/vnd.github+json"
+    })
+  end)
+
+  if not ok then
+    return nil, tostring(handle)
+  end
+
+  if not handle then
+    return nil, "Не удалось открыть HTTP-соединение"
+  end
+
+  local chunks = {}
+  local size = 0
+
+  while true do
+    local readOK, data, reason = pcall(handle.read, 8192)
+
+    if not readOK then
+      pcall(handle.close)
+      return nil, tostring(data)
+    end
+
+    if data then
+      size = size + #data
+
+      if size > MAX_DOWNLOAD_SIZE then
+        pcall(handle.close)
+        return nil, "Размер ответа превышает 10 МБ"
+      end
+
+      chunks[#chunks + 1] = data
+
+      if callback then
+        pcall(callback, size)
+      end
+    elseif reason then
+      pcall(handle.close)
+      return nil, tostring(reason)
+    else
+      break
+    end
+  end
+
+  pcall(handle.close)
+
+  return table.concat(chunks)
+end
+
+--------------------------------------------------
+-- ПРОВЕРКА ПУТЕЙ
+--------------------------------------------------
+
+local function validPath(path)
+  if type(path) ~= "string" or path == "" then
     return false
   end
 
-  if not fs.exists(parentPath) then
-    local ok, createReason = fs.makeDirectory(parentPath)
+  if path:sub(1, 1) == "/" then
+    return false
+  end
 
-    if not ok then
-      setStatus(
-        "Ошибка создания каталога: " ..
-        tostring(createReason)
-      )
+  if path:find("\\", 1, true) then
+    return false
+  end
 
+  if path:find("%z") then
+    return false
+  end
+
+  for part in path:gmatch("[^/]+") do
+    if part == ".." or part == "." then
       return false
     end
   end
 
-  local file, openReason = io.open(filename, "w")
-
-  if not file then
-    setStatus(
-      "Ошибка открытия файла: " .. tostring(openReason)
-    )
-
+  if path == ".git" or path:match("^%.git/") then
     return false
   end
-
-  local success, writeReason = pcall(function()
-    for i = 1, #buffer do
-      local result, reason = file:write(buffer[i])
-
-      if result == nil then
-        error(reason or "ошибка записи")
-      end
-
-      if i < #buffer then
-        result, reason = file:write("\n")
-
-        if result == nil then
-          error(reason or "ошибка записи перевода строки")
-        end
-      end
-    end
-  end)
-
-  local closeSuccess, closeResult, closeReason =
-    pcall(function()
-      return file:close()
-    end)
-
-  if not success then
-    setStatus("Ошибка записи: " .. tostring(writeReason))
-    return false
-  end
-
-  if not closeSuccess then
-    setStatus(
-      "Ошибка закрытия файла: " .. tostring(closeResult)
-    )
-
-    return false
-  end
-
-  if closeResult == nil and closeReason then
-    setStatus(
-      "Ошибка закрытия файла: " .. tostring(closeReason)
-    )
-
-    return false
-  end
-
-  dirty = false
-  undoStack = {}
-
-  setStatus("Файл успешно сохранён.")
 
   return true
 end
 
--- =========================================================
--- ПЕРЕМЕЩЕНИЕ КУРСОРА
--- =========================================================
+--------------------------------------------------
+-- СОХРАНЕНИЕ ФАЙЛОВ
+--------------------------------------------------
 
-local function moveLeft()
-  if cursorX > 1 then
-    cursorX = cursorX - 1
+local function save(path, data)
+  local directory = filesystem.path(path)
 
-  elseif cursorY > 1 then
-    cursorY = cursorY - 1
-    cursorX = lineLength(line()) + 1
-  end
+  if directory and directory ~= "" and not filesystem.exists(directory) then
+    local ok, reason = filesystem.makeDirectory(directory)
 
-  invalidate()
-end
-
-local function moveRight()
-  if cursorX <= lineLength(line()) then
-    cursorX = cursorX + 1
-
-  elseif cursorY < #buffer then
-    cursorY = cursorY + 1
-    cursorX = 1
-  end
-
-  invalidate()
-end
-
-local function moveUp()
-  cursorY = math.max(1, cursorY - 1)
-  clampCursor()
-  invalidate()
-end
-
-local function moveDown()
-  cursorY = math.min(#buffer, cursorY + 1)
-  clampCursor()
-  invalidate()
-end
-
-local function moveHome()
-  cursorX = 1
-  invalidate()
-end
-
-local function moveEnd()
-  cursorX = lineLength(line()) + 1
-  invalidate()
-end
-
--- =========================================================
--- ВСТАВКА ТЕКСТА
--- =========================================================
-
-local function insertText(value)
-  if readonly or type(value) ~= "string" or value == "" then
-    return
-  end
-
-  value = value:gsub("\r\n", "\n")
-  value = value:gsub("\r", "\n")
-
-  if value:find("\n", 1, true) then
-    -- Многострочная вставка.
-    local parts = {}
-
-    for part in (value .. "\n"):gmatch("(.-)\n") do
-      parts[#parts + 1] = part
-    end
-
-    if #parts > 1 then
-      saveUndo()
-
-      local current = line()
-
-      local before = prefix(current, cursorX - 1)
-      local after = suffix(current, cursorX)
-
-      buffer[cursorY] = before .. parts[1]
-
-      for i = 2, #parts - 1 do
-        table.insert(
-          buffer,
-          cursorY + i - 1,
-          parts[i]
-        )
-      end
-
-      table.insert(
-        buffer,
-        cursorY + #parts - 1,
-        parts[#parts] .. after
-      )
-
-      cursorY = cursorY + #parts - 1
-      cursorX = lineLength(parts[#parts]) + 1
-
-      dirty = true
-      invalidate()
-
-      return
+    if not ok and not filesystem.isDirectory(directory) then
+      return false, reason or "Не удалось создать каталог"
     end
   end
 
-  saveUndo()
+  if filesystem.exists(path) and filesystem.isDirectory(path) then
+    return false, "На месте файла уже существует каталог"
+  end
 
-  local current = line()
+  local file, reason = io.open(path, "wb")
 
-  local before = prefix(current, cursorX - 1)
-  local after = suffix(current, cursorX)
+  if not file then
+    return false, reason or "Не удалось открыть файл для записи"
+  end
 
-  buffer[cursorY] = before .. value .. after
+  local writeOK, writeError = file:write(data)
 
-  cursorX = cursorX + lineLength(value)
+  local closeOK, closeError = file:close()
 
-  dirty = true
-  invalidate()
+  if not writeOK then
+    return false, writeError or "Ошибка записи файла"
+  end
+
+  if closeOK == nil or closeOK == false then
+    return false, closeError or "Ошибка закрытия файла"
+  end
+
+  return true
 end
 
--- =========================================================
--- НОВАЯ СТРОКА
--- =========================================================
+--------------------------------------------------
+-- ОСНОВНАЯ УСТАНОВКА
+--------------------------------------------------
 
-local function insertNewLine()
-  if readonly then
-    return
+local function main()
+  initUI()
+
+  if not component.isAvailable("internet") then
+    error("Интернет-компонент не обнаружен")
   end
 
-  saveUndo()
-
-  local current = line()
-
-  local before = prefix(current, cursorX - 1)
-  local after = suffix(current, cursorX)
-
-  buffer[cursorY] = before
-
-  table.insert(buffer, cursorY + 1, after)
-
-  cursorY = cursorY + 1
-  cursorX = 1
-
-  dirty = true
-  invalidate()
-end
-
--- =========================================================
--- BACKSPACE
--- =========================================================
-
-local function backspace()
-  if readonly then
-    return
-  end
-
-  if cursorX > 1 then
-    saveUndo()
-
-    local current = line()
-
-    local before = prefix(current, cursorX - 2)
-    local after = suffix(current, cursorX)
-
-    buffer[cursorY] = before .. after
-
-    cursorX = cursorX - 1
-
-    dirty = true
-
-  elseif cursorY > 1 then
-    saveUndo()
-
-    local previousLength = lineLength(buffer[cursorY - 1])
-
-    buffer[cursorY - 1] =
-      buffer[cursorY - 1] .. buffer[cursorY]
-
-    table.remove(buffer, cursorY)
-
-    cursorY = cursorY - 1
-    cursorX = previousLength + 1
-
-    dirty = true
-  end
-
-  invalidate()
-end
-
--- =========================================================
--- УДАЛЕНИЕ СИМВОЛА
--- =========================================================
-
-local function deleteCharacter()
-  if readonly then
-    return
-  end
-
-  if cursorX <= lineLength(line()) then
-    saveUndo()
-
-    local current = line()
-
-    local before = prefix(current, cursorX - 1)
-    local after = suffix(current, cursorX + 1)
-
-    buffer[cursorY] = before .. after
-
-    dirty = true
-
-  elseif cursorY < #buffer then
-    saveUndo()
-
-    buffer[cursorY] =
-      buffer[cursorY] .. buffer[cursorY + 1]
-
-    table.remove(buffer, cursorY + 1)
-
-    dirty = true
-  end
-
-  invalidate()
-end
-
--- =========================================================
--- УДАЛЕНИЕ СТРОКИ — CTRL + K
--- =========================================================
-
-local function deleteLine()
-  if readonly then
-    return
-  end
-
-  saveUndo()
-
-  table.remove(buffer, cursorY)
-
-  if #buffer == 0 then
-    buffer[1] = ""
-  end
-
-  clampCursor()
-
-  dirty = true
-
-  setStatus("Строка удалена.")
-end
-
--- =========================================================
--- ОЧИСТКА ФАЙЛА — CTRL + L
--- =========================================================
-
-local function clearFile()
-  if readonly then
-    return
-  end
-
-  saveUndo()
-
-  buffer = {""}
-
-  cursorX = 1
-  cursorY = 1
-
-  dirty = true
-
-  setStatus("Содержимое файла очищено.")
-end
-
--- =========================================================
--- ВСТАВКА ИЗ БУФЕРА ОБМЕНА
--- =========================================================
-
-local function pasteClipboard(value)
-  if readonly or type(value) ~= "string" then
-    return
-  end
-
-  insertText(value)
-end
-
--- =========================================================
--- ПОИСК
--- =========================================================
-
-local function findNext()
-  if findText == "" then
-    return false
-  end
-
-  local startY = cursorY
-  local startX = cursorX
-
-  for offset = 0, #buffer - 1 do
-    local row = ((startY + offset - 1) % #buffer) + 1
-
-    local searchStart = offset == 0 and startX or 1
-
-    local byteStart = #prefix(
-      buffer[row],
-      searchStart - 1
-    ) + 1
-
-    local position = buffer[row]:find(
-      findText,
-      byteStart,
-      true
-    )
-
-    if position then
-      cursorY = row
-
-      cursorX = unicode.len(
-        buffer[row]:sub(1, position - 1)
-      ) + 1
-
-      lastSearch = findText
-
-      setStatus("Найдено: " .. findText)
-
-      return true
-    end
-  end
-
-  setStatus("Совпадений не найдено.")
-
-  return false
-end
-
--- =========================================================
--- ВВОД ПОИСКОВОГО ЗАПРОСА
--- =========================================================
-
-local function getControlLetter(char)
-  if type(char) ~= "number" then
-    return nil
-  end
-
-  if char >= 1 and char <= 26 then
-    return string.char(char + 96)
-  end
-
-  if char >= 65 and char <= 90 then
-    return string.char(char + 32)
-  end
-
-  if char >= 97 and char <= 122 then
-    return string.char(char)
-  end
-
-  return nil
-end
-
-local function searchPrompt()
-  local query = findText
-
-  while true do
-    redraw()
-
-    local y = areaY + contentHeight
-
-    setBackground(COLORS.status)
-    setColor(COLORS.headerText)
-
-    gpu.fill(areaX, y, areaW, 1, " ")
-
-    local prompt = " Поиск: " .. query
-
-    gpu.set(
-      areaX,
-      y,
-      unicode.wtrunc(prompt, areaW)
-    )
-
-    local cursor = math.min(
-      areaW,
-      displayWidth(prompt) + 1
-    )
-
-    term.setCursor(areaX + cursor - 1, y)
-
-    local event, address, a, b = term.pull()
-
-    if event == "clipboard" and
-      address == term.keyboard() then
-
-      query = query .. tostring(a or "")
-
-    elseif event == "key_down" and
-      address == term.keyboard() then
-
-      local char = a
-      local code = b
-
-      if code == keyboard.keys.enter then
-        findText = query
-        findNext()
-        return
-
-      elseif code == keyboard.keys.esc then
-        return
-
-      elseif code == keyboard.keys.back then
-        query = unicode.sub(query, 1, -2)
-
-      elseif not keyboard.isControl(char) and
-        char and char ~= 0 then
-
-        query = query .. unicode.char(char)
-      end
-    end
-  end
-end
-
--- =========================================================
--- ВЫХОД И ПРОВЕРКА ИЗМЕНЕНИЙ
--- =========================================================
-
-local function closeEditor()
-  if dirty and not readonly then
-    setStatus("Несохранённые изменения! Сохранить? Y/N")
-
-    while true do
-      redraw()
-
-      local event, address, char, code = term.pull("key_down")
-
-      if address == term.keyboard() then
-        local key = getControlLetter(char)
-
-        if char == string.byte("y") or
-           char == string.byte("Y") or key == "y" then
-
-          if saveFile() then
-            running = false
-          end
-
-          return
-
-        elseif char == string.byte("n") or
-               char == string.byte("N") or key == "n" then
-
-          running = false
-          return
-
-        elseif code == keyboard.keys.esc then
-          setStatus("Выход отменён.")
-          return
-        end
-      end
-    end
+  if UI.enabled then
+    drawScreen({
+      title = "Запуск установщика",
+      status = "Подготовка к установке pcshopOS...",
+      detail = "Проверка компонентов системы",
+      progress = 0,
+      total = 1
+    })
   else
-    running = false
+    log("Установщик pcshopOS")
   end
-end
 
--- =========================================================
--- ОБРАБОТКА КЛАВИШ
--- =========================================================
+  ------------------------------------------------
+  -- ПОЛУЧЕНИЕ ИНФОРМАЦИИ О РЕПОЗИТОРИИ
+  ------------------------------------------------
 
-local function onKeyDown(char, code)
-  local control = keyboard.isControlDown()
-  local key = getControlLetter(char)
+  updateScreen({
+    title = "Подключение к GitHub",
+    status = "Получение информации о репозитории...",
+    detail = OWNER .. "/" .. REPO,
+    progress = 0,
+    total = 1
+  })
 
-  if control then
-    if key == "s" then
-      saveFile()
+  local info, infoError = download(
+    API .. OWNER .. "/" .. REPO
+  )
 
-    elseif key == "w" then
-      closeEditor()
+  if not info then
+    error("GitHub недоступен: " .. tostring(infoError))
+  end
 
-    elseif key == "f" then
-      searchPrompt()
+  local jsonOK, repository = pcall(decodeJSON, info)
 
-    elseif key == "g" then
-      if lastSearch ~= "" then
-        findText = lastSearch
-        moveRight()
-        findNext()
-      end
+  if not jsonOK then
+    error("Ошибка чтения ответа GitHub: " .. tostring(repository))
+  end
 
-    elseif key == "k" then
-      deleteLine()
+  if type(repository) ~= "table" or not repository.default_branch then
+    error("Не удалось определить основную ветку репозитория")
+  end
 
-    elseif key == "u" then
-      if undo() then
-        setStatus("Последнее действие отменено.")
-      else
-        setStatus("Нет действий для отмены.")
-      end
+  local branch = repository.default_branch
 
-    elseif key == "l" then
-      clearFile()
+  updateScreen({
+    title = "Репозиторий найден",
+    status = "Основная ветка: " .. branch,
+    detail = "Подготовка списка файлов...",
+    progress = 1,
+    total = 1
+  })
+
+  ------------------------------------------------
+  -- ПОЛУЧЕНИЕ СПИСКА ФАЙЛОВ
+  ------------------------------------------------
+
+  local treeURL = API .. OWNER .. "/" .. REPO
+    .. "/git/trees/" .. encodeBranch(branch)
+    .. "?recursive=1"
+
+  local treeText, treeError = download(treeURL)
+
+  if not treeText then
+    error("Не удалось получить список файлов: " .. tostring(treeError))
+  end
+
+  local treeOK, tree = pcall(decodeJSON, treeText)
+
+  if not treeOK then
+    error("Ошибка обработки списка файлов: " .. tostring(tree))
+  end
+
+  if type(tree) ~= "table" or type(tree.tree) ~= "table" then
+    error("GitHub не вернул дерево файлов")
+  end
+
+  local files = {}
+
+  for _, entry in ipairs(tree.tree) do
+    if type(entry) == "table"
+      and entry.type == "blob"
+      and validPath(entry.path)
+      and not entry.path:match("^%.")
+      and not entry.path:match("/%.") then
+
+      files[#files + 1] = entry.path
     end
+  end
 
+  table.sort(files)
+
+  if #files == 0 then
+    error("В репозитории не найдено доступных файлов")
+  end
+
+  ------------------------------------------------
+  -- ПОДТВЕРЖДЕНИЕ УСТАНОВКИ
+  ------------------------------------------------
+
+  if UI.enabled then
+    drawScreen({
+      title = "Готово к установке",
+      status = "Репозиторий успешно проверен",
+      detail = "Найдено файлов: " .. #files,
+      progress = 1,
+      total = 1
+    })
+
+    local panel = getPanel()
+
+    drawText(
+      panel.x + 4,
+      panel.y + 10,
+      "Установить pcshopOS в корневой каталог / ?",
+      COLORS.yellow,
+      COLORS.panel
+    )
+
+    drawText(
+      panel.x + 4,
+      panel.y + 12,
+      "Введи y для продолжения или n для отмены",
+      COLORS.gray,
+      COLORS.panel
+    )
+  else
+    print("")
+    print("Найдено файлов: " .. #files)
+    print("Установить pcshopOS в корневой каталог / ?")
+  end
+
+  io.write("Начать установку? [y/N]: ")
+
+  local answer = (io.read() or ""):lower()
+
+  if answer ~= "y"
+    and answer ~= "yes"
+    and answer ~= "д"
+    and answer ~= "да" then
+
+    showMessage(
+      "Установка отменена",
+      "Файлы системы не изменялись",
+      COLORS.yellow
+    )
+
+    print("Установка отменена.")
     return
   end
 
-  if code == keyboard.keys.left then
-    moveLeft()
+  ------------------------------------------------
+  -- ЗАГРУЗКА И УСТАНОВКА ФАЙЛОВ
+  ------------------------------------------------
 
-  elseif code == keyboard.keys.right then
-    moveRight()
+  local installed = 0
+  local errors = 0
+  local total = #files
 
-  elseif code == keyboard.keys.up then
-    moveUp()
+  for index, path in ipairs(files) do
+    local url = RAW .. OWNER .. "/" .. REPO
+      .. "/" .. encodePath(branch)
+      .. "/" .. encodePath(path)
 
-  elseif code == keyboard.keys.down then
-    moveDown()
+    updateScreen({
+      title = "Установка pcshopOS",
+      status = "Загрузка файла " .. index .. " из " .. total,
+      detail = path,
+      progress = index - 1,
+      total = total,
+      installed = installed,
+      errors = errors
+    })
 
-  elseif code == keyboard.keys.home then
-    moveHome()
+    local data, downloadError = download(url)
 
-  elseif code == keyboard.keys["end"] or
-         code == keyboard.keys.ende then
-    moveEnd()
+    if not data then
+      errors = errors + 1
 
-  elseif code == keyboard.keys.pageUp then
-    cursorY = math.max(1, cursorY - contentHeight)
-    clampCursor()
-    invalidate()
+      updateScreen({
+        title = "Ошибка загрузки",
+        status = path,
+        detail = tostring(downloadError),
+        progress = index,
+        total = total,
+        installed = installed,
+        errors = errors
+      })
+    else
+      local target = filesystem.concat("/", path)
 
-  elseif code == keyboard.keys.pageDown then
-    cursorY = math.min(#buffer, cursorY + contentHeight)
-    clampCursor()
-    invalidate()
+      local saveOK, saveError = save(target, data)
 
-  elseif code == keyboard.keys.back then
-    backspace()
+      if saveOK then
+        installed = installed + 1
+      else
+        errors = errors + 1
 
-  elseif code == keyboard.keys.delete then
-    deleteCharacter()
-
-  elseif code == keyboard.keys.enter then
-    insertNewLine()
-
-  elseif code == keyboard.keys.tab then
-    insertText("  ")
-
-  elseif not keyboard.isControl(char) and
-    char ~= 0 and char ~= nil then
-
-    insertText(unicode.char(char))
-  end
-end
-
--- =========================================================
--- РАЗМЕРЫ ТЕРМИНАЛА
--- =========================================================
-
-local function updateArea()
-  areaX, areaY, areaW, areaH = term.getGlobalArea()
-
-  if not areaX or not areaY or
-     not areaW or not areaH then
-    return false
-  end
-
-  if areaW < 20 or areaH < 5 then
-    return false
-  end
-
-  gutterWidth = math.max(
-    4,
-    #tostring(#buffer) + 2
-  )
-
-  contentHeight = math.max(1, areaH - 3)
-
-  clampCursor()
-
-  return true
-end
-
--- =========================================================
--- ЗАГРУЗКА ФАЙЛА
--- =========================================================
-
-local function loadFile()
-  local file, openReason = io.open(filename, "r")
-
-  if not file then
-    if fs.exists(filename) then
-      return false, openReason
+        updateScreen({
+          title = "Ошибка сохранения",
+          status = path,
+          detail = tostring(saveError),
+          progress = index,
+          total = total,
+          installed = installed,
+          errors = errors
+        })
+      end
     end
 
-    buffer = {""}
-    dirty = false
-
-    return true
+    updateScreen({
+      title = "Установка pcshopOS",
+      status = "Обработано файлов: " .. index .. " / " .. total,
+      detail = path,
+      progress = index,
+      total = total,
+      installed = installed,
+      errors = errors
+    })
   end
 
-  -- Читаем содержимое одним запросом.
-  -- Не используем file:lines(), чтобы избежать
-  -- повторного закрытия потока при достижении EOF.
+  ------------------------------------------------
+  -- ЗАВЕРШЕНИЕ
+  ------------------------------------------------
 
-  local readSuccess, content = pcall(function()
-    return file:read("*a")
-  end)
+  if errors == 0 then
+    updateScreen({
+      title = "Установка завершена!",
+      status = "pcshopOS успешно установлена",
+      detail = "Все файлы загружены и сохранены",
+      progress = total,
+      total = total,
+      installed = installed,
+      errors = errors
+    })
 
-  -- Закрываем файл ровно один раз.
-  local closeSuccess, closeResult, closeReason =
-    pcall(function()
-      return file:close()
-    end)
+    if UI.enabled then
+      local panel = getPanel()
 
-  if not readSuccess then
-    return false, content
-  end
-
-  if not closeSuccess then
-    return false, closeResult
-  end
-
-  if closeResult == nil and closeReason then
-    return false, closeReason
-  end
-
-  if type(content) ~= "string" then
-    return false, "не удалось прочитать содержимое файла"
-  end
-
-  -- Нормализация окончаний строк.
-  content = content:gsub("\r\n", "\n")
-  content = content:gsub("\r", "\n")
-
-  buffer = {}
-
-  local start = 1
-
-  while true do
-    local position = content:find("\n", start, true)
-
-    if not position then
-      buffer[#buffer + 1] = content:sub(start)
-      break
-    end
-
-    buffer[#buffer + 1] =
-      content:sub(start, position - 1)
-
-    start = position + 1
-  end
-
-  if #buffer == 0 then
-    buffer = {""}
-  end
-
-  dirty = false
-
-  return true
-end
-
-local loaded, loadReason = loadFile()
-
-if not loaded then
-  io.stderr:write(
-    "edit: ошибка чтения файла: ",
-    tostring(loadReason),
-    "\n"
-  )
-
-  return 1
-end
-
--- =========================================================
--- ЗАПУСК РЕДАКТОРА
--- =========================================================
-
-local oldForeground = gpu.getForeground()
-local oldBackground = gpu.getBackground()
-
-local function finish()
-  pcall(term.clear)
-  pcall(term.setCursor, 1, 1)
-  pcall(term.setCursorBlink, true)
-
-  if oldForeground then
-    pcall(gpu.setForeground, oldForeground)
-  end
-
-  if oldBackground then
-    pcall(gpu.setBackground, oldBackground)
-  end
-end
-
-local success, editorError = pcall(function()
-  if not updateArea() then
-    error("размер терминала слишком мал.")
-  end
-
-  setBackground(COLORS.background)
-  setColor(COLORS.foreground)
-
-  term.setCursorBlink(false)
-  term.clear()
-
-  while running do
-    if screenDirty then
-      redraw()
-    end
-
-    local event, address, a, b, c = term.pull()
-
-    if event == "key_down" and
-      address == term.keyboard() then
-
-      onKeyDown(a, b)
-
-    elseif event == "clipboard" and
-      address == term.keyboard() then
-
-      pasteClipboard(a)
-
-    elseif event == "scroll" and
-      address == term.screen() then
-
-      local oldY = cursorY
-
-      cursorY = math.max(
-        1,
-        math.min(#buffer, cursorY - c * 3)
+      drawText(
+        panel.x + 4,
+        panel.y + 16,
+        "Для запуска новой системы выполни reboot",
+        COLORS.green,
+        COLORS.panel
       )
-
-      if oldY ~= cursorY then
-        clampCursor()
-        invalidate()
-      end
-
-    elseif event == "touch" and
-      address == term.screen() then
-
-      local x = a - areaX + 1
-      local y = b - areaY + 1
-
-      if y >= 1 and y <= contentHeight then
-        cursorY = y + scrollY
-
-        if x > gutterWidth then
-          local targetDisplayX =
-            x - gutterWidth + scrollX
-
-          local current = line()
-
-          cursorX = 1
-
-          while cursorX <= lineLength(current) do
-            local width = displayWidth(
-              prefix(current, cursorX)
-            )
-
-            if width >= targetDisplayX then
-              break
-            end
-
-            cursorX = cursorX + 1
-          end
-        else
-          cursorX = 1
-        end
-
-        clampCursor()
-        invalidate()
-      end
-
-    elseif event == "drag" and
-      address == term.screen() then
-
-      local x = a - areaX + 1
-      local y = b - areaY + 1
-
-      if y >= 1 and y <= contentHeight then
-        cursorY = y + scrollY
-
-        if x > gutterWidth then
-          local targetDisplayX =
-            x - gutterWidth + scrollX
-
-          local current = line()
-
-          cursorX = 1
-
-          while cursorX <= lineLength(current) do
-            if displayWidth(prefix(current, cursorX)) >=
-              targetDisplayX then
-              break
-            end
-
-            cursorX = cursorX + 1
-          end
-        else
-          cursorX = 1
-        end
-
-        clampCursor()
-        invalidate()
-      end
-
-    elseif event == "screen_resized" then
-      if updateArea() then
-        invalidate()
-      end
     end
+
+    print("")
+    log("Установка успешно завершена!")
+    log("Установлено файлов: " .. installed)
+    log("Ошибок: 0")
+    log("Выполни reboot для перезагрузки компьютера")
+  else
+    updateScreen({
+      title = "Установка завершена с ошибками",
+      status = "Не все файлы удалось установить",
+      detail = "Проверь подключение и повтори установку",
+      progress = total,
+      total = total,
+      installed = installed,
+      errors = errors
+    })
+
+    print("")
+    log("Установка завершена с ошибками")
+    log("Установлено файлов: " .. installed)
+    log("Ошибок: " .. errors)
+    log("Повтори установку после устранения ошибок")
   end
-end)
-
-finish()
-
-if not success then
-  io.stderr:write(
-    "edit: внутренняя ошибка редактора: ",
-    tostring(editorError),
-    "\n"
-  )
-
-  return 1
 end
 
-return 0
+--------------------------------------------------
+-- ЗАПУСК И ОБРАБОТКА ОШИБОК
+--------------------------------------------------
+
+local ok, err = pcall(main)
+
+if not ok then
+  local message = tostring(err)
+
+  if UI.enabled then
+    drawScreen({
+      title = "Критическая ошибка",
+      status = cutText(message, UI.width - 15),
+      detail = "Установка была остановлена",
+      progress = 0,
+      total = 1,
+      errors = 1
+    })
+
+    local panel = getPanel()
+
+    drawText(
+        center - 13,
+        panel.y + panel.height - 2,
+        "pcshopOS  |  GitHub Installer",
+        COLORS.muted,
+        COLORS.panel
+    )
+    end
+
+  print("")
+  log("КРИТИЧЕСКАЯ ОШИБКА: " .. message)
+end
+
+if gpu then
+  pcall(gpu.setBackground, 0x000000)
+  pcall(gpu.setForeground, 0xFFFFFF)
+end
