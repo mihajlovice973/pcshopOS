@@ -1,0 +1,268 @@
+
+-- =========================================================
+-- pcshopOS: ПРИВЕТСТВЕННЫЙ ЭКРАН
+-- =========================================================
+-- Отображает информацию об операционной системе,
+-- случайное приветствие и состояние домашнего накопителя.
+--
+-- Файл приветствий:
+-- /usr/misc/greetings.txt
+--
+-- Поддерживается русский язык и UTF-8.
+-- =========================================================
+
+local computer = require("computer")
+local unicode = require("unicode")
+local tty = require("tty")
+local fs = require("filesystem")
+
+-- =========================================================
+-- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+-- =========================================================
+
+-- Получение экранной ширины строки.
+local function displayWidth(value)
+  if unicode.wlen then
+    return unicode.wlen(value)
+  end
+
+  return unicode.len(value)
+end
+
+-- Разделение длинного слова на части.
+local function splitWord(word, maxWidth)
+  local result = {}
+  local position = 1
+  local length = unicode.len(word)
+
+  while position <= length do
+    local part = unicode.sub(word, position, position + maxWidth - 1)
+
+    if part == "" then
+      break
+    end
+
+    result[#result + 1] = part
+    position = position + unicode.len(part)
+  end
+
+  return result
+end
+
+-- Перенос текста с учётом ширины терминала.
+local function wrapText(value, maxWidth)
+  local result = {}
+  local current = ""
+
+  for word in value:gmatch("%S+") do
+    local wordWidth = displayWidth(word)
+
+    -- Разбиваем слишком длинные слова.
+    if wordWidth > maxWidth then
+      if current ~= "" then
+        result[#result + 1] = current
+        current = ""
+      end
+
+      local parts = splitWord(word, maxWidth)
+
+      for index = 1, #parts - 1 do
+        result[#result + 1] = parts[index]
+      end
+
+      current = parts[#parts] or ""
+
+    else
+      local candidate = current == ""
+        and word
+        or current .. " " .. word
+
+      if displayWidth(candidate) > maxWidth then
+        result[#result + 1] = current
+        current = word
+      else
+        current = candidate
+      end
+    end
+  end
+
+  if current ~= "" then
+    result[#result + 1] = current
+  end
+
+  return result
+end
+
+-- =========================================================
+-- ИНФОРМАЦИЯ О СИСТЕМЕ
+-- =========================================================
+
+local version = _OSVERSION or "pcshopOS"
+local memory = math.floor(computer.totalMemory() / 1024)
+
+local systemInfo = string.format(
+  "%s (%d КБ ОЗУ)",
+  version,
+  memory
+)
+
+-- =========================================================
+-- ПОЛУЧЕНИЕ РАЗМЕРА ТЕРМИНАЛА
+-- =========================================================
+
+local viewport = tty.getViewport()
+local terminalWidth = viewport or math.huge
+
+-- Оставляем место для рамки и внутренних отступов.
+local maxWidth = math.max(
+  1,
+  math.min(terminalWidth - 4, 80)
+)
+
+-- =========================================================
+-- ЗАГРУЗКА ПРИВЕТСТВИЙ
+-- =========================================================
+
+local greeting = ""
+local greetingPath = "/usr/misc/greetings.txt"
+
+local file = io.open(greetingPath, "r")
+
+if file then
+  local greetings = {}
+
+  local success, err = pcall(function()
+    for line in file:lines() do
+      line = line:gsub("^%s+", ""):gsub("%s+$", "")
+
+      if line ~= "" then
+        greetings[#greetings + 1] = line
+      end
+    end
+  end)
+
+  file:close()
+
+  if success and #greetings > 0 then
+    greeting = greetings[math.random(#greetings)]
+  end
+end
+
+-- =========================================================
+-- ПОДГОТОВКА СОДЕРЖИМОГО
+-- =========================================================
+
+local lines = {}
+
+-- Информация об операционной системе.
+local versionLines = wrapText(systemInfo, maxWidth)
+
+for _, line in ipairs(versionLines) do
+  lines[#lines + 1] = line
+end
+
+-- Приветственное сообщение.
+if greeting ~= "" then
+  local greetingLines = wrapText(greeting, maxWidth)
+
+  for _, line in ipairs(greetingLines) do
+    lines[#lines + 1] = line
+  end
+end
+
+-- =========================================================
+-- ВЫЧИСЛЕНИЕ ШИРИНЫ РАМКИ
+-- =========================================================
+
+local maxLine = 1
+
+for _, line in ipairs(lines) do
+  maxLine = math.max(
+    maxLine,
+    displayWidth(line)
+  )
+end
+
+-- =========================================================
+-- СИМВОЛЫ РАМКИ
+-- =========================================================
+
+local topLeft = unicode.char(0x2552)
+local topRight = unicode.char(0x2555)
+local horizontal = unicode.char(0x2550)
+
+local vertical = unicode.char(0x2502)
+
+local bottomLeft = unicode.char(0x2514)
+local bottomRight = unicode.char(0x2518)
+local bottomHorizontal = unicode.char(0x2500)
+
+-- =========================================================
+-- ВЫВОД ПРИВЕТСТВЕННОГО ЭКРАНА
+-- =========================================================
+
+-- Верхняя граница.
+io.write(
+  topLeft,
+  string.rep(horizontal, maxLine + 2),
+  topRight,
+  "\n"
+)
+
+-- Содержимое рамки.
+for _, line in ipairs(lines) do
+  local padding = maxLine - displayWidth(line)
+
+  io.write(
+    vertical,
+    " ",
+    line,
+    string.rep(" ", padding + 1),
+    vertical,
+    "\n"
+  )
+end
+
+-- Нижняя граница.
+io.write(
+  bottomLeft,
+  string.rep(bottomHorizontal, maxLine + 2),
+  bottomRight,
+  "\n"
+)
+
+-- =========================================================
+-- ПРОВЕРКА ДОМАШНЕГО НАКОПИТЕЛЯ
+-- =========================================================
+
+local success, readonly = pcall(function()
+  local homeFilesystem = fs.get("home")
+
+  if not homeFilesystem then
+    return nil
+  end
+
+  return homeFilesystem.isReadOnly()
+end)
+
+if success and readonly then
+  io.write(
+    "\27[33m",
+    "Внимание: домашний каталог доступен ",
+    "только для чтения.\n",
+    "Для установки системы используйте install ",
+    "и перезагрузите компьютер.",
+    "\27[0m\n"
+  )
+elseif not success then
+  io.write(
+    "\27[33m",
+    "Предупреждение: не удалось проверить ",
+    "состояние домашнего накопителя.",
+    "\27[0m\n"
+  )
+end
+
+-- =========================================================
+-- ЗАВЕРШЕНИЕ ПРИВЕТСТВЕННОГО ЭКРАНА
+-- =========================================================
