@@ -892,9 +892,9 @@ local function drawFooter()
   setColor(COLORS.headerText)
 
   gpu.fill(areaX, y, areaW, 1, " ")
-
+  
   local footer =
-    " ^S Сохранить  ^W Выход  ^F Поиск  ^K Удалить  ^U Отмена "
+    "Contrl +  ^S Сохранить  ^W Выход  ^F Поиск  ^K Удалить  ^O Очистить  ^U Отмена "
 
   if displayWidth(footer) > areaW then
     footer = unicode.wtrunc(footer, areaW)
