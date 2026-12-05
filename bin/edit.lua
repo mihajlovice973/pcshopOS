@@ -15,6 +15,21 @@ local MAX_DOWNLOAD_SIZE = 10 * 1024 * 1024
 local FRAME = 0
 
 local gpu = component.isAvailable("gpu") and component.gpu or nil
+
+local originalForeground
+local originalBackground
+
+if gpu then
+  local ok, foreground, background = pcall(function()
+    return gpu.getForeground(), gpu.getBackground()
+  end)
+
+  if ok then
+    originalForeground = foreground
+    originalBackground = background
+  end
+end
+
 local unicode = require("unicode")
 
 -- Цветовая палитра pcshopOS
@@ -1112,19 +1127,25 @@ if not ok then
     local panel = getPanel()
 
     drawText(
-        center - 13,
-        panel.y + panel.height - 2,
-        "pcshopOS  |  GitHub Installer",
-        COLORS.muted,
-        COLORS.panel
+      panel.x + 4,
+      panel.y + 14,
+      "Проверь подключение и повтори попытку",
+      COLORS.red,
+      COLORS.panel
     )
-    end
+  end
 
   print("")
   log("КРИТИЧЕСКАЯ ОШИБКА: " .. message)
 end
 
 if gpu then
-  pcall(gpu.setBackground, 0x000000)
-  pcall(gpu.setForeground, 0xFFFFFF)
+  if originalBackground ~= nil then
+    pcall(gpu.setBackground, originalBackground)
+  end
+
+  if originalForeground ~= nil then
+    pcall(gpu.setForeground, originalForeground)
+  end
 end
+
