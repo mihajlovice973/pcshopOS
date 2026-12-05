@@ -1,17 +1,17 @@
-
+```lua
 -- =========================================================
 -- pcshopOS: EDIT — КОНСОЛЬНЫЙ РЕДАКТОР КОДА
 -- =========================================================
--- Версия: 3.0.0
+-- Версия: 3.0.1
 --
 -- Возможности:
 --   * Нумерация строк.
 --   * Подсветка Lua, JSON и JavaScript.
---   * Автоматическое определение языка.
---   * Unicode и поддержка кириллицы.
+--   * Автоматическое определение языка по расширению.
+--   * Поддержка Unicode и кириллицы.
 --   * Поиск текста.
 --   * Вставка из буфера обмена.
---   * Прокрутка мышью.
+--   * Прокрутка мышью без перемещения курсора.
 --   * Сохранение файлов.
 --   * Отмена последнего действия.
 --   * Удаление строк и содержимого.
@@ -29,7 +29,7 @@
 --   Ctrl + L       Очистить файл.
 --   Стрелки        Перемещение курсора.
 --   Home / End     Начало / конец строки.
---   PageUp/Down    Прокрутка.
+--   PageUp/Down    Перемещение на страницу.
 --
 -- =========================================================
 
@@ -39,8 +39,9 @@ local shell = require("shell")
 local term = require("term")
 local text = require("text")
 local unicode = require("unicode")
+local event = require("event")
 
-local VERSION = "3.0.0"
+local VERSION = "3.0.1"
 
 -- =========================================================
 -- ПРОВЕРКА ТЕРМИНАЛА
@@ -115,8 +116,11 @@ end
 
 local fileSystem = fs.get(filename)
 
-local readonly = options.r or
-  (fileSystem ~= nil and fileSystem.isReadOnly())
+local readonly = options.r == true
+
+if fileSystem then
+  readonly = readonly or fileSystem.isReadOnly()
+end
 
 if not fileSystem and not fs.exists(filename) then
   local parentFS = fs.get(parentPath)
@@ -179,6 +183,7 @@ local cursorY = 1
 
 -- cursorX — позиция в символах Unicode.
 -- scrollX — горизонтальное смещение в экранных ячейках.
+-- scrollY — вертикальное смещение в строках.
 
 local scrollX = 0
 local scrollY = 0
@@ -196,6 +201,31 @@ local gutterWidth = 5
 local contentHeight = 1
 
 local statusMessage = ""
+
+-- =========================================================
+-- ЗАЩИТА ОТ ПОВТОРНОГО CTRL + K
+-- =========================================================
+
+local heldKeys = {}
+
+local function isKeyRepeat(code)
+  if code == nil then
+    return false
+  end
+
+  if heldKeys[code] then
+    return true
+  end
+
+  heldKeys[code] = true
+  return false
+end
+
+local function releaseKey(code)
+  if code ~= nil then
+    heldKeys[code] = nil
+  end
+end
 
 -- =========================================================
 -- ОПРЕДЕЛЕНИЕ ЯЗЫКА
@@ -297,17 +327,26 @@ local function cursorDisplayX()
   ) + 1
 end
 
+-- =========================================================
+-- ПРОКРУТКА И ВИДИМОСТЬ КУРСОРА
+-- =========================================================
+
+-- Эта функция ограничивает прокрутку,
+-- но не перемещает её вслед за курсором.
+
 local function updateViewport()
   clampCursor()
 
   local visibleHeight = math.max(1, contentHeight)
   local visibleWidth = math.max(1, areaW - gutterWidth)
 
-  if cursorY <= scrollY then
-    scrollY = cursorY - 1
-  elseif cursorY > scrollY + visibleHeight then
-    scrollY = cursorY - visibleHeight
-  end
+  scrollY = math.max(
+    0,
+    math.min(
+      scrollY,
+      math.max(0, #buffer - visibleHeight)
+    )
+  )
 
   local displayX = cursorDisplayX()
 
@@ -318,12 +357,51 @@ local function updateViewport()
   end
 
   scrollX = math.max(0, scrollX)
-  scrollY = math.max(0, scrollY)
 end
 
+-- Вызывается при перемещении курсора,
+-- чтобы курсор оставался в видимой области.
+
+local function ensureCursorVisible()
+  clampCursor()
+
+  if cursorY <= scrollY then
+    scrollY = cursorY - 1
+  elseif cursorY > scrollY + contentHeight then
+    scrollY = cursorY - contentHeight
+  end
+
+  scrollY = math.max(
+    0,
+    math.min(
+      scrollY,
+      math.max(0, #buffer - contentHeight)
+    )
+  )
+
+  local displayX = cursorDisplayX()
+  local visibleWidth = math.max(1, areaW - gutterWidth)
+
+  if displayX <= scrollX then
+    scrollX = displayX - 1
+  elseif displayX > scrollX + visibleWidth then
+    scrollX = displayX - visibleWidth
+  end
+
+  scrollX = math.max(0, scrollX)
+end
+
+-- Экранные координаты курсора.
+-- Если курсор находится за пределами экрана,
+-- функция всё равно возвращает его реальные координаты.
+
 local function cursorPosition()
-  return areaX + gutterWidth + cursorDisplayX() - scrollX - 1,
-         areaY + cursorY - scrollY - 1
+  local x = areaX + gutterWidth +
+    cursorDisplayX() - scrollX - 1
+
+  local y = areaY + cursorY - scrollY - 1
+
+  return x, y
 end
 
 -- =========================================================
@@ -362,6 +440,7 @@ local function undo()
   dirty = true
 
   clampCursor()
+  ensureCursorVisible()
   invalidate()
 
   return true
@@ -850,10 +929,25 @@ local function redraw()
   drawStatus()
   drawFooter()
 
-  local x, y = cursorPosition()
+  local cursorVisible =
+    cursorY > scrollY and
+    cursorY <= scrollY + contentHeight
 
-  term.setCursor(x, y)
-  term.setCursorBlink(true)
+  if cursorVisible then
+    local x, y = cursorPosition()
+
+    local minX = areaX + gutterWidth
+    local maxX = areaX + areaW - 1
+
+    if x >= minX and x <= maxX then
+      term.setCursor(x, y)
+      term.setCursorBlink(true)
+    else
+      term.setCursorBlink(false)
+    end
+  else
+    term.setCursorBlink(false)
+  end
 
   screenDirty = false
 end
@@ -937,15 +1031,13 @@ local function saveFile()
 
   dirty = false
   undoStack = {}
-  
-  -- Восстанавливаем основной фон редактора.
+
   setBackground(COLORS.background)
   setColor(COLORS.foreground)
-  
-  setStatus("clear")
-  
+
+  statusMessage = ""
   invalidate()
-  
+
   return true
 end
 
@@ -962,6 +1054,7 @@ local function moveLeft()
     cursorX = lineLength(line()) + 1
   end
 
+  ensureCursorVisible()
   invalidate()
 end
 
@@ -974,28 +1067,33 @@ local function moveRight()
     cursorX = 1
   end
 
+  ensureCursorVisible()
   invalidate()
 end
 
 local function moveUp()
   cursorY = math.max(1, cursorY - 1)
   clampCursor()
+  ensureCursorVisible()
   invalidate()
 end
 
 local function moveDown()
   cursorY = math.min(#buffer, cursorY + 1)
   clampCursor()
+  ensureCursorVisible()
   invalidate()
 end
 
 local function moveHome()
   cursorX = 1
+  ensureCursorVisible()
   invalidate()
 end
 
 local function moveEnd()
   cursorX = lineLength(line()) + 1
+  ensureCursorVisible()
   invalidate()
 end
 
@@ -1012,7 +1110,6 @@ local function insertText(value)
   value = value:gsub("\r", "\n")
 
   if value:find("\n", 1, true) then
-    -- Многострочная вставка.
     local parts = {}
 
     for part in (value .. "\n"):gmatch("(.-)\n") do
@@ -1047,6 +1144,7 @@ local function insertText(value)
       cursorX = lineLength(parts[#parts]) + 1
 
       dirty = true
+      ensureCursorVisible()
       invalidate()
 
       return
@@ -1065,6 +1163,7 @@ local function insertText(value)
   cursorX = cursorX + lineLength(value)
 
   dirty = true
+  ensureCursorVisible()
   invalidate()
 end
 
@@ -1092,6 +1191,7 @@ local function insertNewLine()
   cursorX = 1
 
   dirty = true
+  ensureCursorVisible()
   invalidate()
 end
 
@@ -1134,6 +1234,7 @@ local function backspace()
     dirty = true
   end
 
+  ensureCursorVisible()
   invalidate()
 end
 
@@ -1169,6 +1270,7 @@ local function deleteCharacter()
     dirty = true
   end
 
+  ensureCursorVisible()
   invalidate()
 end
 
@@ -1190,6 +1292,7 @@ local function deleteLine()
   end
 
   clampCursor()
+  ensureCursorVisible()
 
   dirty = true
 
@@ -1211,6 +1314,9 @@ local function clearFile()
 
   cursorX = 1
   cursorY = 1
+
+  scrollX = 0
+  scrollY = 0
 
   dirty = true
 
@@ -1265,6 +1371,8 @@ local function findNext()
       ) + 1
 
       lastSearch = findText
+
+      ensureCursorVisible()
 
       setStatus("Найдено: " .. findText)
 
@@ -1328,15 +1436,16 @@ local function searchPrompt()
     )
 
     term.setCursor(areaX + cursor - 1, y)
+    term.setCursorBlink(true)
 
-    local event, address, a, b = term.pull()
+    local eventName, address, a, b = event.pull()
 
-    if event == "clipboard" and
+    if eventName == "clipboard" and
       address == term.keyboard() then
 
       query = query .. tostring(a or "")
 
-    elseif event == "key_down" and
+    elseif eventName == "key_down" and
       address == term.keyboard() then
 
       local char = a
@@ -1348,6 +1457,7 @@ local function searchPrompt()
         return
 
       elseif code == keyboard.keys.esc then
+        invalidate()
         return
 
       elseif code == keyboard.keys.back then
@@ -1373,7 +1483,8 @@ local function closeEditor()
     while true do
       redraw()
 
-      local event, address, char, code = term.pull("key_down")
+      local eventName, address, char, code =
+        event.pull("key_down")
 
       if address == term.keyboard() then
         local key = getControlLetter(char)
@@ -1425,7 +1536,6 @@ local function onKeyDown(char, code)
     elseif key == "g" then
       if lastSearch ~= "" then
         findText = lastSearch
-        moveRight()
         findNext()
       end
 
@@ -1468,11 +1578,13 @@ local function onKeyDown(char, code)
   elseif code == keyboard.keys.pageUp then
     cursorY = math.max(1, cursorY - contentHeight)
     clampCursor()
+    ensureCursorVisible()
     invalidate()
 
   elseif code == keyboard.keys.pageDown then
     cursorY = math.min(#buffer, cursorY + contentHeight)
     clampCursor()
+    ensureCursorVisible()
     invalidate()
 
   elseif code == keyboard.keys.back then
@@ -1519,6 +1631,11 @@ local function updateArea()
 
   clampCursor()
 
+  scrollY = math.min(
+    scrollY,
+    math.max(0, #buffer - contentHeight)
+  )
+
   return true
 end
 
@@ -1540,15 +1657,10 @@ local function loadFile()
     return true
   end
 
-  -- Читаем содержимое одним запросом.
-  -- Не используем file:lines(), чтобы избежать
-  -- повторного закрытия потока при достижении EOF.
-
   local readSuccess, content = pcall(function()
     return file:read("*a")
   end)
 
-  -- Закрываем файл ровно один раз.
   local closeSuccess, closeResult, closeReason =
     pcall(function()
       return file:close()
@@ -1570,7 +1682,6 @@ local function loadFile()
     return false, "не удалось прочитать содержимое файла"
   end
 
-  -- Нормализация окончаний строк.
   content = content:gsub("\r\n", "\n")
   content = content:gsub("\r", "\n")
 
@@ -1624,7 +1735,6 @@ local function finish()
   pcall(term.setCursor, 1, 1)
   pcall(term.setCursorBlink, true)
 
-  -- Восстанавливаем исходные цвета терминала.
   if oldForeground then
     pcall(gpu.setForeground, oldForeground)
   end
@@ -1633,7 +1743,6 @@ local function finish()
     pcall(gpu.setBackground, oldBackground)
   end
 
-  -- Очищаем экран с восстановленным фоном.
   pcall(term.clear)
 end
 
@@ -1653,34 +1762,68 @@ local success, editorError = pcall(function()
       redraw()
     end
 
-    local event, address, a, b, c = term.pull()
+    local eventName, address, a, b, c = event.pull()
 
-    if event == "key_down" and
+    -- Клавиатура.
+    if eventName == "key_down" and
       address == term.keyboard() then
 
-      onKeyDown(a, b)
+      local key = getControlLetter(a)
+      local repeated = false
 
-    elseif event == "clipboard" and
-      address == term.keyboard() then
-
-      pasteClipboard(a)
-
-    elseif event == "scroll" and
-      address == term.screen() then
-
-      local oldY = cursorY
-
-      cursorY = math.max(
-        1,
-        math.min(#buffer, cursorY - c * 3)
-      )
-
-      if oldY ~= cursorY then
-        clampCursor()
-        invalidate()
+      if keyboard.isControlDown() and key == "k" then
+        repeated = isKeyRepeat(b)
       end
 
-    elseif event == "touch" and
+      if not repeated then
+        onKeyDown(a, b)
+      end
+
+    -- Отпускание клавиши.
+    elseif eventName == "key_up" and
+      address == term.keyboard() then
+
+      releaseKey(b)
+
+    -- Колёсико мыши.
+    elseif eventName == "scroll" and
+      address == term.screen() then
+
+      local scrollAmount = tonumber(c) or 0
+
+      -- Собираем накопившиеся события прокрутки.
+      while true do
+        local nextEvent, nextAddress, nextX, nextY, nextDirection =
+          event.pull(0, "scroll")
+
+        if nextEvent ~= "scroll" then
+          break
+        end
+
+        if nextAddress == term.screen() then
+          scrollAmount = scrollAmount +
+            (tonumber(nextDirection) or 0)
+        end
+      end
+
+      if scrollAmount ~= 0 then
+        local oldScrollY = scrollY
+
+        scrollY = math.max(
+          0,
+          math.min(
+            math.max(0, #buffer - contentHeight),
+            scrollY - scrollAmount * 3
+          )
+        )
+
+        if oldScrollY ~= scrollY then
+          invalidate()
+        end
+      end
+
+    -- Нажатие мышью.
+    elseif eventName == "touch" and
       address == term.screen() then
 
       local x = a - areaX + 1
@@ -1713,10 +1856,12 @@ local success, editorError = pcall(function()
         end
 
         clampCursor()
+        ensureCursorVisible()
         invalidate()
       end
 
-    elseif event == "drag" and
+    -- Перемещение мыши с зажатой кнопкой.
+    elseif eventName == "drag" and
       address == term.screen() then
 
       local x = a - areaX + 1
@@ -1746,11 +1891,14 @@ local success, editorError = pcall(function()
         end
 
         clampCursor()
+        ensureCursorVisible()
         invalidate()
       end
 
-    elseif event == "screen_resized" then
+    -- Изменение размера экрана.
+    elseif eventName == "screen_resized" then
       if updateArea() then
+        ensureCursorVisible()
         invalidate()
       end
     end
@@ -1770,3 +1918,4 @@ if not success then
 end
 
 return 0
+```
